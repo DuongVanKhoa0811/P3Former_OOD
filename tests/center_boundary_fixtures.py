@@ -14,6 +14,8 @@ real data.
   logs, in the layout of the real one.
 * ``accumulated_dataset``: that dataset after the analysis pass, built once per
   process.
+* ``analysed_dataset``: a dataset after the whole command line
+  (``center_boundary.main``), built once per process.
 
 The ground truth is derived here on its own, from the raw ids 17 and 28 and the
 ignore index 24, and the sweep folders, the dump folders and the pkl names are
@@ -21,6 +23,8 @@ spelled out here on their own too, so a test does not check the tool against
 the tool's own constants.
 """
 import atexit
+import contextlib
+import io
 import os
 import pickle
 import tempfile
@@ -366,3 +370,37 @@ def accumulated_dataset() -> Dict[str, object]:
         acc = CB.accumulate(frames, splits, workers=2, progress=None)
         _ACCUMULATED.update(paths, frames=frames, splits=splits, acc=acc)
     return dict(_ACCUMULATED)
+
+
+_ANALYSED = {}
+
+
+def analysed_dataset() -> Dict[str, object]:
+    """A dataset after the command line has run on it, built once per process.
+
+    The result has the paths of ``make_dataset`` and ``cb_dir``, the output
+    folder, where ``center_boundary.main`` ran with ``--workers 2 --resamples
+    50``. The dataset and ``cb_dir`` live in a temporary directory that is
+    removed when the process exits. It is a dataset of its own, not the one of
+    ``accumulated_dataset``. The lines that ``main`` printed are kept in
+    ``stdout``, so that a test run prints nothing. Tests must not change
+    anything in it, and copy what they want to damage.
+
+    It imports ``center_boundary`` when it is called, so a test file has to
+    have ``tools/center_boundary`` on ``sys.path``.
+    """
+    if not _ANALYSED:
+        import center_boundary as CB
+        tmp = tempfile.TemporaryDirectory(prefix='center_boundary_analysed_')
+        atexit.register(tmp.cleanup)
+        paths = make_dataset(os.path.join(tmp.name, 'dataset'))
+        cb_dir = os.path.join(tmp.name, 'center_boundary')
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code = CB.main(['--dump-root', paths['dump_root'], '--data-root',
+                            paths['data_root'], '--out-dir', cb_dir,
+                            '--workers', '2', '--resamples', '50'])
+        if code != 0:
+            raise RuntimeError(f'center_boundary.main returned {code}')
+        _ANALYSED.update(paths, cb_dir=cb_dir, stdout=printed.getvalue())
+    return dict(_ANALYSED)

@@ -7,7 +7,9 @@ the pass over both dumps that adds every frame to the per-block histograms
 come out of those histograms (set_hists and summarise: metrics, bootstrap
 intervals and verdicts); and the sample frames, chosen from the labels alone,
 with the sidecar of each (select_samples, largest_ood_object, closeup_window,
-outcome_codes and write_sidecars).
+outcome_codes and write_sidecars); and the checks and the command line (the
+sweep check, write_checks, run_checks, ensure_outside_data, write_meta and
+main).
 
 Run from the repo root:
     /home/khoadv/miniconda3/envs/p3former/bin/python tests/test_center_boundary.py
@@ -17,6 +19,7 @@ or with pytest:
 import contextlib
 import csv
 import glob
+import json
 import math
 import multiprocessing.process as mp_process
 import os
@@ -1226,6 +1229,683 @@ def test_sidecars():
     print('test_sidecars passed')
 
 
+# ------------------------------------------------------ the checks, helpers
+_LOG_SUFFIX = {'cetran': '', 'test': '_test', 'test_cetran': '_test_cetran'}   # the folders of the sweep logs
+_CHECK_NAMES = ['alignment', 'totals', 'point counts', 'split list', 'sweep', 'range', 'samples']
+
+
+def _whole_set_hists(acc):
+    """The whole-set histograms [2 (ID, OOD), B] of Test, Cetran and Test + Cetran.
+
+    They are summed over the distance bands here, where the tool sums the regions, so that a slip in either shows.
+    """
+    band = acc['band_hist'].sum(axis=2)                       # [test / cetran, label, bin]
+    return {'test': band[0], 'cetran': band[1], 'test_cetran': band[0] + band[1]}
+
+
+def _our_sweep_row(whole, axis, k):
+    """AUROC, AP and FPR@95 in percent of score k, the bins of g and u below 1e-7 merged, written out on its own."""
+    lo, hi = int(axis['offsets'][k]), int(axis['offsets'][k + 1])
+    h_id, h_ood = whole[0][lo:hi], whole[1][lo:hi]
+    if axis['kinds'][k] != 'energy':
+        j = int(np.flatnonzero(S.fine_edges(axis['kinds'][k]) == 1e-7)[0])
+        h_id, h_ood = np.r_[h_id[:j].sum(), h_id[j:]], np.r_[h_ood[:j].sum(), h_ood[j:]]
+    m = S.ood_metrics(h_id, h_ood)
+    return tuple(100 * m[name] for name in ('auroc', 'ap', 'fpr95'))
+
+
+def _write_matched_logs(root, ds, shift=None, counts=None):
+    """Write the six sweep logs of a dump root so that the random sweep's rows are our own numbers.
+
+    Our numbers are those of ``_our_sweep_row`` over ``ds['acc']``, rounded to two decimals by the log's format, so a
+    comparison finds every difference under 0.005. ``shift[(set, sweep key)]`` adds (AUROC, AP, FPR@95) to one row.
+    The ID and OOD counts of the logs are the dataset's, unless ``counts[set]`` says otherwise.
+    """
+    acc, shift = ds['acc'], shift or {}
+    axis = S.score_axis([s['name'] for s in ds['splits']])
+    whole = _whole_set_hists(acc)
+    true = {key: (int(acc['frame_n_id'][acc['frame_set'] == i].sum()), int(acc['frame_n_ood'][acc['frame_set'] == i].sum()))
+            for i, key in enumerate(('test', 'cetran'))}
+    true['test_cetran'] = (true['test'][0] + true['cetran'][0], true['test'][1] + true['cetran'][1])
+    counts = dict(true, **(counts or {}))
+    fx.write_sweep_logs(root, {})
+    for set_key, suffix in _LOG_SUFFIX.items():
+        rows = {}
+        for k, name in enumerate(axis['names']):
+            sweep_key = ('msp', 'energy')[k] if k < 2 else name + '_group_msp'
+            row = _our_sweep_row(whole[set_key], axis, k)
+            rows[sweep_key] = tuple(v + d for v, d in zip(row, shift.get((set_key, sweep_key), (0, 0, 0))))
+        fx.write_sweep_log(os.path.join(root, 'bipartitions' + suffix, 'bipartitions.log'), rows, *counts[set_key])
+
+
+def _check_compare_with_sweep(ds):
+    acc, splits = ds['acc'], ds['splits']
+    names = ['flat-msp', 'flat-energy'] + [s['name'] for s in splits]
+    hists = CB.set_hists(acc)
+    tau = {key: np.full(len(names), 0.1) for key in CB.SET_KEYS}
+    axis, whole = S.score_axis(names[2:]), _whole_set_hists(acc)
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_matched_logs(tmp, ds)
+        rows = CB.compare_with_sweep(hists, splits, tau, tmp)
+        # one row per set and score: the sets in the order of SET_KEYS, the scores in score order
+        assert [(r['set'], r['score']) for r in rows] == [(k, n) for k in ('test', 'cetran', 'test_cetran') for n in names]
+        assert [r['sweep_key'] for r in rows[:5]] == ['msp', 'energy', 's16_group_msp', 's0.1.2.3.4_group_msp', 's9.10_group_msp']
+        assert {r['status'] for r in rows} == {'PASS'}
+        for r in rows:
+            assert set(r) == {'set', 'score', 'sweep_key', 'auroc', 'ap', 'fpr95', 'sweep_auroc', 'sweep_ap', 'sweep_fpr95',
+                              'd_auroc', 'd_ap', 'd_fpr95', 'tau95', 'status'}
+            ours = _our_sweep_row(whole[r['set']], axis, names.index(r['score']))   # flat MSP is u, Energy is not merged, a split is g
+            assert (r['auroc'], r['ap'], r['fpr95']) == pytest.approx(ours)
+            for metric in ('auroc', 'ap', 'fpr95'):
+                assert r['d_' + metric] == pytest.approx(r[metric] - r['sweep_' + metric]) and abs(r['d_' + metric]) <= 0.005 + 1e-9
+            assert r['tau95'] == 0.1
+
+        def statuses(shift, tau=tau):
+            _write_matched_logs(tmp, ds, shift=shift)
+            return {(r['set'], r['score']): r['status'] for r in CB.compare_with_sweep(hists, splits, tau, tmp)}
+
+        # one row off by more than the tolerance fails alone, whichever metric and direction; within it, nothing fails
+        for offset in ((0.2, 0, 0), (-0.2, 0, 0), (0, 0.2, 0), (0, -0.2, 0), (0, 0, 0.6), (0, 0, -0.6)):
+            out = statuses({('cetran', 's0.1.2.3.4_group_msp'): offset})
+            assert {k: v for k, v in out.items() if v != 'PASS'} == {('cetran', 's0.1.2.3.4'): 'FAIL'}
+        assert set(statuses({('test', 'msp'): (0.05, -0.05, 0.3)}).values()) == {'PASS'}
+        # the tau95 of a row is the one of its own score and set (score k reads tau[set][k]): an exempt row is listed, with its difference
+        tau2 = {key: np.full(len(names), 0.1) for key in CB.SET_KEYS}
+        tau2['test'][0], tau2['cetran'][3], tau2['test'][1] = 1e-6, 1e-6, -5.0
+        shift = {('test', 'msp'): (1.0, 0, 0), ('cetran', 's0.1.2.3.4_group_msp'): (10.0, 0, 0), ('test', 'energy'): (1.0, 0, 0)}
+        _write_matched_logs(tmp, ds, shift=shift)
+        rows2 = CB.compare_with_sweep(hists, splits, tau2, tmp)
+        out = {(r['set'], r['score']): r['status'] for r in rows2}
+        assert {k: v for k, v in out.items() if v != 'PASS'} == {('test', 'flat-msp'): 'EXEMPT', ('cetran', 's0.1.2.3.4'): 'EXEMPT',
+                                                                  ('test', 'flat-energy'): 'FAIL'}   # Energy has no exemption
+        row = next(r for r in rows2 if (r['set'], r['score']) == ('cetran', 's0.1.2.3.4'))
+        assert row['d_auroc'] == pytest.approx(-10.0, abs=0.01) and row['tau95'] == 1e-6
+        # a row that the logs lack is a FAIL with NaN, not a crash and not a pass
+        log = os.path.join(tmp, 'bipartitions_test', 'bipartitions.log')
+        logged = sha.parse_logs([log])
+        del logged['s9.10_group_msp']
+        fx.write_sweep_log(log, logged, *CB.sweep_point_counts(tmp)['test'])
+        gone = {(r['set'], r['score']): r for r in CB.compare_with_sweep(hists, splits, tau, tmp)}[('test', 's9.10')]
+        assert gone['status'] == 'FAIL' and math.isnan(gone['sweep_auroc']) and math.isnan(gone['d_auroc'])
+
+        # the ID and OOD counts come from the random sweep's log of each set
+        counts = {key: (1000 + i, 100 + i) for i, key in enumerate(('cetran', 'test', 'test_cetran'))}
+        _write_matched_logs(tmp, ds, counts=counts)
+        assert CB.sweep_point_counts(tmp) == counts
+        log = CB.sweep_logs(tmp, 'test')[1]
+        with open(log) as fh:
+            lines = [line for line in fh.read().splitlines() if not line.startswith('Point-level')]
+        with open(log, 'w') as fh:
+            fh.write('\n'.join(lines) + '\n')
+        with pytest.raises(ValueError, match=r'Point-level OOD evaluation'):
+            CB.sweep_point_counts(tmp)
+        os.remove(log)
+        with pytest.raises(FileNotFoundError, match='bipartitions_test'):
+            CB.sweep_point_counts(tmp)
+
+
+def _dump_totals(ds, folder):
+    """Frames, points, ID points and OOD points of a dump folder, counted from its npz files."""
+    totals = dict(frames=0, points=0, n_id=0, n_ood=0)
+    for name in sorted(os.listdir(os.path.join(ds['dump_root'], folder))):
+        with np.load(os.path.join(ds['dump_root'], folder, name)) as z:
+            totals['frames'] += 1
+            totals['points'] += len(z['ood'])
+            totals['n_ood'] += int(z['ood'].sum())
+            totals['n_id'] += int((z['valid'] & ~z['ood']).sum())
+    return totals
+
+
+def _passing_checks(ds, tmp, **log_options):
+    """The arguments of run_checks under which all seven checks pass: matched sweep logs and stand-ins for the sidecars."""
+    acc, splits = ds['acc'], ds['splits']
+    root = os.path.join(tmp, 'dump')
+    _write_matched_logs(root, ds, **log_options)
+    samples = CB.select_samples(CB.frame_table(acc))
+    os.makedirs(os.path.join(tmp, 'samples'))
+    sidecars = [os.path.join(tmp, 'samples', CB.sidecar_name(sample) + '.npz') for sample in samples]
+    for path in sidecars:
+        with open(path, 'wb') as fh:
+            fh.write(b'not a real sidecar')
+    return dict(acc=acc, splits=splits, hists=CB.set_hists(acc),
+                tau={key: np.full(2 + len(splits), 0.1) for key in CB.SET_KEYS},
+                samples=samples, sidecars=sidecars, dump_root=root, limited=False,
+                expected_totals={'test': (110, 330000), 'cetran': (86, 258000)}, expected_splits=(3, 's16', 's9.10'))
+
+
+def _not_passing(good, **changes):
+    """run_checks with some arguments changed: the items that are not PASS, by name."""
+    items, _ = CB.run_checks(**dict(good, **changes))
+    return {item['name']: item for item in items if item['status'] != 'PASS'}
+
+
+def _check_run_checks(ds):
+    acc = ds['acc']
+    with tempfile.TemporaryDirectory() as tmp:
+        good = _passing_checks(ds, os.path.join(tmp, 'good'))
+        items, rows = CB.run_checks(**good)
+        assert [i['name'] for i in items] == _CHECK_NAMES and {i['status'] for i in items} == {'PASS'}
+        assert all(set(i) == {'name', 'status', 'detail'} for i in items) and len(rows) == 15
+        detail = {i['name']: i['detail'] for i in items}                  # the numbers that the full run is read against
+        cetran, test = _dump_totals(ds, 'logits'), _dump_totals(ds, 'logits_test')
+        cetran_id, cetran_ood, test_id, test_ood = cetran['n_id'], cetran['n_ood'], test['n_id'], test['n_ood']
+        assert detail['alignment'].startswith('196 frames, 588000 points')
+        assert detail['totals'] == 'test 110 frames, 330000 points; cetran 86 frames, 258000 points'
+        assert detail['point counts'] == (f'ID / OOD points: cetran {cetran_id} / {cetran_ood}; test {test_id} / {test_ood}; '
+                                          f'test_cetran {cetran_id + test_id} / {cetran_ood + test_ood}')
+        assert detail['split list'] == '3 splits, from s16 to s9.10'
+        assert detail['sweep'] == '15 rows, 15 PASS, 0 EXEMPT (tau95 below 1e-05), 0 FAIL'
+        assert detail['range'].startswith('Energy values outside their bins: 0 on test, 0 on cetran; ')
+        assert detail['samples'] == '8 samples (at most 14), 8 sidecars'
+
+        # a --limit run does not cover the sets: three checks are not run, and the logs are not even read
+        items, rows = CB.run_checks(**dict(good, limited=True, dump_root=os.path.join(tmp, 'nowhere'),
+                                           expected_totals={'test': (1, 1), 'cetran': (1, 1)}))
+        assert {i['name']: i['status'] for i in items} == dict(zip(_CHECK_NAMES, ['PASS', 'NOT RUN', 'NOT RUN', 'PASS', 'NOT RUN', 'PASS', 'PASS']))
+        assert rows == [] and all('--limit' in i['detail'] for i in items if i['status'] == 'NOT RUN')
+
+        bad = _not_passing(good, expected_totals={'test': (110, 330001), 'cetran': (86, 258000)})
+        assert list(bad) == ['totals'] and bad['totals']['status'] == 'FAIL'
+        assert bad['totals']['detail'] == ('test 110 frames, 330000 points (expected 110 frames, 330001 points); '
+                                           'cetran 86 frames, 258000 points')
+        assert list(_not_passing(good, expected_totals={'test': (110, 330000), 'cetran': (87, 258000)})) == ['totals']
+        for wrong in ((4, 's16', 's9.10'), (3, 's0', 's9.10'), (3, 's16', 's0')):    # the count, the first and the last
+            bad = _not_passing(good, expected_splits=wrong)
+            assert list(bad) == ['split list'] and bad['split list']['detail'].startswith('3 splits, from s16 to s9.10, expected ')
+        bad = _not_passing(good, acc=dict(acc, energy_out=np.array([0, 3])))
+        assert list(bad) == ['range'] and bad['range']['detail'] == '3 Energy values outside their bins on cetran'
+        assert list(_not_passing(good, acc=dict(acc, energy_out=np.array([2, 0])))) == ['range']
+        points, ignored = acc['frame_n_points'].copy(), acc['frame_n_ignored'].copy()
+        points[3] = 0
+        bad = _not_passing(good, acc=dict(acc, frame_n_points=points))                 # a frame that was never counted
+        assert bad['alignment']['status'] == 'FAIL' and '1 without points' in bad['alignment']['detail']
+        ignored[5] += 1
+        bad = _not_passing(good, acc=dict(acc, frame_n_ignored=ignored))             # counts that do not add up
+        assert list(bad) == ['alignment'] and '1 whose ID, OOD and ignored points do not add up' in bad['alignment']['detail']
+        never = {key: acc[key].copy() for key in ('frame_n_points', 'frame_n_id', 'frame_n_ood', 'frame_n_ignored')}
+        for array in never.values():
+            array[3] = 0                                                              # every count of a frame is 0: it never ran
+        bad = _not_passing(good, acc=dict(acc, **never))
+        assert bad['alignment']['status'] == 'FAIL' and '196 frames, 1 without points, 0 whose' in bad['alignment']['detail']
+
+        # more than 1% of a g score's OOD points in the bottom bin: range fails, and the sweep row of that score moves too
+        axis = S.score_axis([s['name'] for s in ds['splits']])
+        hists = {key: {part: value.copy() for part, value in sets.items()} for key, sets in good['hists'].items()}
+        hists['test']['region'][S.OOD, 0, axis['offsets'][2]] += 10 ** 6
+        bad = _not_passing(good, hists=hists)
+        assert set(bad) == {'sweep', 'range'} and '% of the OOD points of s16 on test are in [0, 1e-40)' in bad['range']['detail']
+        hists['test']['region'][S.OOD, 0, axis['offsets'][2]] -= 10 ** 6 - 1                      # a single point is not 1%
+        assert 'range' not in _not_passing(good, hists=hists)
+        lo, hi = int(axis['offsets'][2]), int(axis['offsets'][3])
+        hists['test']['region'][S.OOD, :, lo:hi] = 0                                                # 1 of 100 OOD points is 1%: too many
+        hists['test']['region'][S.OOD, 0, lo], hists['test']['region'][S.OOD, 0, lo + 1] = 1, 99
+        assert 'range' in _not_passing(good, hists=hists)
+        hists['test']['region'][S.OOD, 0, lo], hists['test']['region'][S.OOD, 0, lo + 1] = 0, 100
+        assert 'range' not in _not_passing(good, hists=hists)
+
+        # the samples: at most 14, and one sidecar file each, named after its sample
+        fourteen = dict(samples=(good['samples'] * 2)[:14], sidecars=(good['sidecars'] * 2)[:14])
+        assert not _not_passing(good, **fourteen)                                 # 14 are allowed, 15 are not
+        bad = _not_passing(good, samples=(good['samples'] * 2)[:15], sidecars=(good['sidecars'] * 2)[:15])
+        assert list(bad) == ['samples'] and '15 samples, more than 14' in bad['samples']['detail']
+        assert list(_not_passing(good, samples=good['samples'] * 2, sidecars=good['sidecars'] * 2)) == ['samples']
+        assert 'more than 14' in _not_passing(good, samples=good['samples'] * 2, sidecars=good['sidecars'] * 2)['samples']['detail']
+        bad = _not_passing(good, sidecars=good['sidecars'][:-1])
+        assert list(bad) == ['samples'] and '7 sidecars for 8 samples' in bad['samples']['detail']
+        assert 'is not the sidecar of sample 1' in _not_passing(good, sidecars=good['sidecars'][::-1])['samples']['detail']
+        assert 'no sample frames' in _not_passing(good, samples=[], sidecars=[])['samples']['detail']
+        os.remove(good['sidecars'][2])
+        open(good['sidecars'][3], 'wb').close()
+        assert list(_not_passing(good)) == ['samples']
+        detail = _not_passing(good)['samples']['detail']
+        assert good['sidecars'][2] in detail and good['sidecars'][3] in detail and 'missing or empty' in detail   # the empty one too
+
+        # the sweep logs: another number of points is a FAIL of point counts, a row off by 0.3 AUROC one of sweep
+        other = _passing_checks(ds, os.path.join(tmp, 'other'), counts={'test': (test_id, test_ood + 1)})
+        bad = _not_passing(other)
+        assert list(bad) == ['point counts'] and f'test {test_id} / {test_ood} (the sweep log has {test_id} / {test_ood + 1})' in bad[
+            'point counts']['detail']
+        other = _passing_checks(ds, os.path.join(tmp, 'other_id'), counts={'test': (test_id + 1, test_ood)})
+        bad = _not_passing(other)
+        assert list(bad) == ['point counts'] and f'test {test_id} / {test_ood} (the sweep log has {test_id + 1} / {test_ood})' in bad[
+            'point counts']['detail']
+        off = _passing_checks(ds, os.path.join(tmp, 'off'), shift={('cetran', 's9.10_group_msp'): (0.3, 0, 0)})
+        bad = _not_passing(off)
+        assert list(bad) == ['sweep'] and bad['sweep']['status'] == 'FAIL'
+        assert bad['sweep']['detail'] == '15 rows, 14 PASS, 0 EXEMPT (tau95 below 1e-05), 1 FAIL; failing: cetran/s9.10'
+        _, rows = CB.run_checks(**off)
+        assert [r['status'] for r in rows].count('FAIL') == 1 and len(rows) == 15       # the table lists every row
+        tiny = dict(off['tau'], cetran=np.array([0.1, 0.1, 0.1, 0.1, 1e-6]))
+        assert not _not_passing(off, tau=tiny)                                            # exempt: listed, not held to the tolerances
+        assert '1 EXEMPT' in {i['name']: i for i in CB.run_checks(**dict(off, tau=tiny))[0]}['sweep']['detail']
+
+
+def _check_write_checks_file(ds):
+    items = [dict(name='alignment', status='PASS', detail='196 frames'), dict(name='totals', status='NOT RUN', detail='--limit run'),
+             dict(name='sweep', status='PASS', detail='15 rows, 14 PASS, 1 EXEMPT')]
+    names = ['flat-msp', 'flat-energy'] + [s['name'] for s in ds['splits']]
+    rows = CB.compare_with_sweep(CB.set_hists(ds['acc']), ds['splits'], {key: np.full(5, 0.1) for key in CB.SET_KEYS}, ds['dump_root'])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'checks.md')
+        for with_rows in ([], rows):
+            assert CB.write_checks(path, items, with_rows) == 0                    # NOT RUN and EXEMPT are not FAILs
+            with open(path) as fh:
+                lines = fh.read().splitlines()
+            assert lines[:3] == ['# Center/boundary checks', '', 'Status: ALL PASS']
+            assert lines[4:7] == ['- PASS alignment: 196 frames', '- NOT RUN totals: --limit run', '- PASS sweep: 15 rows, 14 PASS, 1 EXEMPT']
+            assert os.listdir(tmp) == ['checks.md']                                  # no temporary file is left
+        # the table lists every row, the failing ones as well (the synthetic logs of the dataset differ from our numbers)
+        table = [line for line in lines if line.startswith('| ')]               # the header, its rule, then the rows
+        assert len(table) == 2 + len(rows) and table[0].startswith('| set | score | sweep key | AUROC | sweep | diff |')
+        assert set(table[1].replace('|', '').split()) == {'---'}
+        assert [line.split(' | ')[:2] for line in table[2:]] == [[f'| {r["set"]}', r['score']] for r in rows]
+        first = table[2].split(' | ')
+        assert first[2] == 'msp' and first[-1] == 'FAIL |' and first[4] == '90.00' and first[5] == '%+.3f' % (rows[0]['auroc'] - 90.0)
+        assert len(names) == 5 and sum(line.endswith('| FAIL |') for line in table[2:]) == 15
+        # each FAIL item counts once, and the Status line says how many
+        failing = items + [dict(name='range', status='FAIL', detail='x'), dict(name='samples', status='FAIL', detail='y')]
+        assert CB.write_checks(path, failing, rows) == 2
+        with open(path) as fh:
+            lines = fh.read().splitlines()
+        assert lines[2] == 'Status: 2 FAIL (read nothing else until this is understood)'
+        assert '- FAIL range: x' in lines and '- FAIL samples: y' in lines
+        with pytest.raises(ValueError, match='FAILED'):                              # a misspelt FAIL must not pass as no FAIL
+            CB.write_checks(path, [dict(name='range', status='FAILED', detail='z')], [])
+        assert CB.write_checks(path, [], []) == 0
+
+
+def _boundary_shares(ds, set_key):
+    """The share of the ID and of the OOD points of a set within 0.5 m of another label, from its dumps and PLYs."""
+    boundary_id = boundary_ood = n_id = n_ood = 0
+    for frame in CB.list_frames(ds['dump_root'], ds['data_root']):
+        if frame['set'] == set_key:
+            with np.load(frame['npz']) as z:
+                labels = CB.eval_labels(z['mapped'], z['ood'])
+            ply = read_dso_ply(frame['ply'])
+            near = CB.edge_distance(np.stack([ply['x'], ply['y'], ply['z']], 1), labels) < 0.5
+            n_id, n_ood = n_id + int((labels < 24).sum()), n_ood + int((labels == 24).sum())
+            boundary_id, boundary_ood = boundary_id + int((near & (labels < 24)).sum()), boundary_ood + int((near & (labels == 24)).sum())
+    return boundary_id / n_id, boundary_ood / n_ood
+
+
+def _check_cli_outputs(ds):
+    cb = ds['cb_dir']
+    assert sorted(os.listdir(cb)) == ['bootstrap.tsv', 'checks.md', 'hist.npz', 'meta.json', 'metrics.tsv', 'samples',
+                                      'splits.tsv', 'verdict.tsv']
+    assert not glob.glob(os.path.join(cb, '**', '*.tmp'), recursive=True)           # every file was moved into place
+    with open(os.path.join(cb, 'meta.json')) as fh:
+        meta = json.load(fh)
+    with open(os.path.join(cb, 'checks.md')) as fh:
+        checks = fh.read().splitlines()
+    names = ['flat-msp', 'flat-energy', 's16', 's0.1.2.3.4', 's9.10']
+    assert list(meta) == ['sets', 'blocks', 'bins', 'tau95', 'score_names', 'splits', 'samples', 'n_resamples', 'seed', 'limit', 'checks']
+    assert meta['score_names'] == names and [s['name'] for s in CB.read_splits_tsv(os.path.join(cb, 'splits.tsv'))] == names[2:]
+    assert (meta['n_resamples'], meta['seed'], meta['limit']) == (50, 0, None)
+    assert meta['splits'][1] == dict(name='s0.1.2.3.4', ids=[0, 1, 2, 3, 4], names=['car', 'bicycle', 'motorcycle', 'truck', 'bus'],
+                                     improvement={'cetran': 4.0, 'test': 4.0, 'test_cetran': 4.0}, worst=4.0)
+
+    assert sum(line.startswith('| ') for line in checks) == 2 + 3 * 5                 # the table: a header, its rule, 15 rows
+    with tempfile.TemporaryDirectory() as again:                                     # --resamples 50 and the seed 0 of the bootstrap
+        CB.summarise(CB.load_hist(os.path.join(cb, 'hist.npz')), CB.read_splits_tsv(os.path.join(cb, 'splits.tsv')), again,
+                     n_resamples=50, seed=0)
+        for name in ('metrics.tsv', 'bootstrap.tsv', 'verdict.tsv'):
+            with open(os.path.join(again, name), 'rb') as a, open(os.path.join(cb, name), 'rb') as b:
+                assert a.read() == b.read(), name
+    # the synthetic dataset fails three checks, and the file, the meta and the printed line count them alike
+    assert [line.split(':')[0] for line in checks if line.startswith('- FAIL ')] == ['- FAIL totals', '- FAIL split list', '- FAIL sweep']
+    assert checks[:3] == ['# Center/boundary checks', '', 'Status: 3 FAIL (read nothing else until this is understood)']
+    assert meta['checks'] == {'n_fail': 3}
+    printed = ds['stdout'].splitlines()
+    assert printed[0] == '196 frames (110 test, 86 cetran), 5 blocks, 3 splits, 2 workers'
+    assert sum(line.startswith('block ') for line in printed) == 5
+    assert printed[-1] == 'checks: 4 PASS, 3 FAIL, 0 EXEMPT, 0 NOT RUN'
+
+    # the sets, counted here from the dumps on their own
+    dumps = {'test': _dump_totals(ds, 'logits_test'), 'cetran': _dump_totals(ds, 'logits')}
+    dumps['test_cetran'] = {k: dumps['test'][k] + dumps['cetran'][k] for k in dumps['test']}
+    sequences = {'test': {'(2024-01-01) Seq A': 80, '(2024-01-01) Seq B': 30},
+                 'cetran': {'(2026-01-01) Seq C': 60, '(2026-01-01) Seq D': 26}}
+    sequences['test_cetran'] = dict(sequences['test'], **sequences['cetran'])
+    assert list(meta['sets']) == ['test', 'cetran', 'test_cetran']
+    for key, total in dumps.items():
+        got = meta['sets'][key]
+        assert (got['frames'], got['points'], got['n_id'], got['n_ood']) == (total['frames'], total['points'], total['n_id'], total['n_ood'])
+        assert got['n_ignored'] == total['points'] - total['n_id'] - total['n_ood']
+        assert got['frames_per_sequence'] == sequences[key] and list(got['frames_per_sequence']) == list(sequences[key])
+    share = _boundary_shares(ds, 'cetran')
+    assert (meta['sets']['cetran']['boundary_share_id'], meta['sets']['cetran']['boundary_share_ood']) == pytest.approx(share)
+    assert 0 < share[0] < 1 and 0 < share[1] < 1
+    assert meta['blocks'] == {
+        'test': dict(n_blocks=3, blocks_per_sequence={'(2024-01-01) Seq A': 2, '(2024-01-01) Seq B': 1}),
+        'cetran': dict(n_blocks=2, blocks_per_sequence={'(2026-01-01) Seq C': 1, '(2026-01-01) Seq D': 1}),
+        'test_cetran': dict(n_blocks=5, blocks_per_sequence={'(2024-01-01) Seq A': 2, '(2024-01-01) Seq B': 1,
+                                                             '(2026-01-01) Seq C': 1, '(2026-01-01) Seq D': 1})}
+    bins = meta['bins']
+    assert bins['offsets'] == [0, 13701, 63701, 72402, 81103, 89804] and bins['n_bins'] == 89804
+    assert bins['kinds'] == {'g': dict(n_bins=8701, first_edge=0.0, last_edge=0.5), 'u': dict(n_bins=13701, first_edge=0.0, last_edge=1.0),
+                             'energy': dict(n_bins=50000, first_edge=-200.0, last_edge=50.0)}
+    assert list(bins['coarse_bins']) == ['test', 'cetran', 'test_cetran']
+    assert all(list(per_set) == names and all(1 <= n <= 100 for n in per_set.values()) for per_set in bins['coarse_bins'].values())
+
+    # tau95 for each set and score; a sample's sidecar holds the same thresholds, flat MSP then the splits (energy has no view)
+    assert list(meta['tau95']) == ['test', 'cetran', 'test_cetran'] and all(list(t) == names for t in meta['tau95'].values())
+    assert len({meta['tau95']['test'][name] for name in names[2:]}) == 3                # one threshold for each split
+    assert [s['rank'] for s in meta['samples']] == list(range(1, 9)) and {s['pick'] for s in meta['samples']} == {'most', 'median'}
+    for sample in meta['samples']:
+        assert set(sample) == {'rank', 'set', 'sequence', 'frame_id', 'sample_id', 'pick', 'n_ood', 'sidecar', 'window', 'n_points'}
+        with np.load(os.path.join(cb, sample['sidecar'])) as sc:
+            tau = meta['tau95'][sample['set']]
+            assert sc['tau95'].tolist() == [tau['flat-msp']] + [tau[name] for name in names[2:]]
+            assert sc['window'].tolist() == [sample['window'][key] for key in ('cx', 'cy', 'h')]
+            assert len(sc['xyz']) == sample['n_points'] == len(read_dso_ply(str(sc['lidar_path'])))
+            assert (str(sc['sample_id']), int(sc['rank']), str(sc['pick'])) == (sample['sample_id'], sample['rank'], sample['pick'])
+    assert [s['sidecar'] for s in meta['samples']] == sorted(f'samples/{n}' for n in os.listdir(os.path.join(cb, 'samples')))
+
+
+def _tree(folder):
+    """Every file under a folder, with its size and modification time, to see that nothing was touched."""
+    return {os.path.join(top, name): (os.path.getsize(os.path.join(top, name)), os.stat(os.path.join(top, name)).st_mtime_ns)
+            for top, _, names in os.walk(folder) for name in names}
+
+
+def _check_data_refusals(ds):
+    with tempfile.TemporaryDirectory() as root:
+        # as on server A, annotations is a link to the dataset's own tree, outside the data folder
+        data, tree = os.path.join(root, 'data', 'dso'), os.path.join(root, 'ssd', 'Annotation_Final')
+        os.makedirs(data)
+        os.makedirs(tree)
+        os.symlink(tree, os.path.join(data, 'annotations'))
+        for bad in (tree, os.path.join(tree, 'cb'), os.path.join(data, 'annotations', 'deep', 'cb'), os.path.join(data, 'annotations')):
+            with pytest.raises(ValueError, match='inside the data folder'):
+                CB.ensure_outside_data(bad, data)
+        for fine in (os.path.join(root, 'data', 'dso2', 'cb'), os.path.join(root, 'ssd', 'other'), os.path.join(root, 'ssd'),
+                     os.path.join(root, 'dso')):                        # a name that merely starts like the data folder's is fine
+            CB.ensure_outside_data(fine, data)
+        here = os.getcwd()
+        try:
+            os.chdir(root)                                                # relative paths are compared by where they lead
+            for bad in ('data/dso/cb', 'data/dso/../dso/cb', 'data/dso'):
+                with pytest.raises(ValueError):
+                    CB.ensure_outside_data(bad, 'data/dso')
+            CB.ensure_outside_data('out', 'data/dso')
+            CB.ensure_outside_data('data/dso2', 'data/dso')
+        finally:
+            os.chdir(here)
+
+    # the command line refuses before it creates or writes anything
+    before = _tree(ds['data_root'])
+    args = ['--dump-root', ds['dump_root'], '--data-root', ds['data_root']]
+    with tempfile.TemporaryDirectory() as tmp:
+        link = os.path.join(tmp, 'link')
+        os.symlink(ds['data_root'], link)
+        for target in (os.path.join(ds['data_root'], 'cb'), os.path.join(ds['data_root'], 'annotations', 'cb'), os.path.join(link, 'cb')):
+            with pytest.raises(ValueError, match='inside the data folder'):
+                CB.main(args + ['--out-dir', target])
+            assert not os.path.exists(target) and not os.path.exists(os.path.realpath(target))
+    assert _tree(ds['data_root']) == before and not os.path.exists(os.path.join(ds['data_root'], 'cb'))
+
+
+def _run_outputs(folder):
+    """What a run wrote that does not change from run to run: the bytes of the text files, the arrays of hist.npz and the sidecars."""
+    out = {}
+    for name in ('splits.tsv', 'metrics.tsv', 'bootstrap.tsv', 'verdict.tsv', 'checks.md', 'meta.json'):
+        with open(os.path.join(folder, name), 'rb') as fh:
+            out[name] = fh.read()
+    out['hist.npz'] = {k: v for k, v in CB.load_hist(os.path.join(folder, 'hist.npz')).items() if k != 'frame_seconds'}   # timings differ
+    out['samples'] = {}
+    for name in sorted(os.listdir(os.path.join(folder, 'samples'))):
+        if name.endswith('.npz') and os.path.isfile(os.path.join(folder, 'samples', name)):
+            with np.load(os.path.join(folder, 'samples', name)) as sc:
+                out['samples'][name] = {k: sc[k] for k in sc.files}
+    return out
+
+
+def _same_outputs(a, b):
+    assert a.keys() == b.keys()
+    for key in ('splits.tsv', 'metrics.tsv', 'bootstrap.tsv', 'verdict.tsv', 'checks.md', 'meta.json'):
+        assert a[key] == b[key], key
+    assert a['hist.npz'].keys() == b['hist.npz'].keys() and all(np.array_equal(a['hist.npz'][k], b['hist.npz'][k]) for k in a['hist.npz'])
+    assert a['samples'].keys() == b['samples'].keys()
+    for name, arrays in a['samples'].items():
+        assert arrays.keys() == b['samples'][name].keys() and all(np.array_equal(arrays[k], b['samples'][name][k]) for k in arrays)
+
+
+def _check_reruns(ds):
+    base = ['--dump-root', ds['dump_root'], '--data-root', ds['data_root'], '--workers', '2', '--resamples', '20']
+    with tempfile.TemporaryDirectory() as root:
+        out = os.path.join(root, 'out')                                  # main creates the folder
+
+        def run(*extra, folder=out):
+            recorder = _Recorder()
+            with contextlib.redirect_stdout(recorder):
+                assert CB.main(base + ['--out-dir', folder] + list(extra)) == 0
+            return recorder.text.splitlines()
+
+        lines = run('--limit', '20')
+        assert lines[0] == '20 frames (10 test, 10 cetran), 2 blocks, 3 splits, 2 workers'
+        assert sorted(line.split(' (')[0] for line in lines if line.startswith('block ')) == ['block 1/2', 'block 2/2']
+        assert lines[-1] == 'checks: 3 PASS, 1 FAIL, 0 EXEMPT, 3 NOT RUN'
+        first = _run_outputs(out)
+        meta = json.loads(first['meta.json'])                              # a smoke run records its limit, resamples and frames
+        assert (meta['limit'], meta['n_resamples'], meta['seed'], meta['checks']) == (20, 20, 0, {'n_fail': 1})
+        assert (meta['sets']['test']['frames'], meta['sets']['cetran']['frames'], meta['sets']['test_cetran']['frames']) == (10, 10, 20)
+        assert [i for i in first['checks.md'].decode().splitlines() if i.startswith('- ')][1:3] == [
+            '- NOT RUN totals: --limit run: this check needs the whole sets',
+            '- NOT RUN point counts: --limit run: this check needs the whole sets']
+
+        # a re-run into the same folder removes the old sidecars (only *.npz files directly inside samples/), and nothing else
+        samples = os.path.join(out, 'samples')
+        os.makedirs(os.path.join(samples, 'sub'))
+        os.makedirs(os.path.join(samples, 'dir.npz'))
+        np.savez(os.path.join(samples, '99_stale.npz'), x=np.zeros(1))
+        np.savez(os.path.join(samples, 'sub', 'x.npz'), x=np.zeros(1))
+        with open(os.path.join(samples, 'notes.txt'), 'w') as fh:
+            fh.write('keep')
+        hist = os.path.join(out, 'hist.npz')
+        stamp = os.stat(hist).st_mtime_ns
+        real_summarise, calls = CB.summarise, []
+
+        def record(*args, **kwargs):
+            calls.append(args + tuple(kwargs.values()))
+            return real_summarise(*args, **kwargs)
+        CB.summarise = record
+        try:
+            lines = run('--limit', '20', '--skip-accumulate')            # the same inputs: the same files, hist.npz not rewritten
+        finally:
+            CB.summarise = real_summarise
+        assert calls[0][3:] == (20, 0, 2)                                # --resamples, the seed of the bootstrap, --workers
+        assert lines[0] == '20 frames (10 test, 10 cetran), 2 blocks, 3 splits, 2 workers'
+        assert not [line for line in lines if line.startswith('block ')] and any('--skip-accumulate' in line for line in lines)
+        assert sorted(os.listdir(samples)) == sorted(['dir.npz', 'notes.txt', 'sub'] + list(first['samples']))
+        assert os.path.exists(os.path.join(samples, 'sub', 'x.npz')) and os.stat(hist).st_mtime_ns == stamp
+        _same_outputs(first, _run_outputs(out))
+        with open(os.path.join(out, 'meta.json')) as fh:
+            assert sorted(s['sidecar'] for s in json.load(fh)['samples']) == sorted('samples/' + name for name in first['samples'])
+
+        # a refused --skip-accumulate leaves the folder as it was, the meta.json and checks.md of the finished run included
+        before = _tree(out)
+        with pytest.raises(ValueError, match='limit'):
+            run('--skip-accumulate')
+        assert _tree(out) == before and {os.path.join(out, 'meta.json'), os.path.join(out, 'checks.md')} <= set(before)
+        other = os.path.join(root, 'other')
+        shutil.copytree(out, other)
+        acc = CB.load_hist(os.path.join(other, 'hist.npz'))
+        acc['frame_sample_id'] = acc['frame_sample_id'].copy()
+        acc['frame_sample_id'][3] = 'elsewhere/00000003'                # a hist.npz from other dumps
+        CB.save_hist(os.path.join(other, 'hist.npz'), acc)
+        before = _tree(other)
+        with pytest.raises(ValueError, match='other frames'):
+            run('--limit', '20', '--skip-accumulate', folder=other)
+        assert _tree(other) == before
+        scores = os.path.join(root, 'scores')
+        shutil.copytree(out, scores)
+        acc = CB.load_hist(os.path.join(scores, 'hist.npz'))
+        acc['score_names'] = np.array(['flat-msp', 'flat-energy', 's16', 's9.10', 's0.1.2.3.4'])     # the splits in another order
+        CB.save_hist(os.path.join(scores, 'hist.npz'), acc)
+        before = _tree(scores)
+        with pytest.raises(ValueError, match='hist.npz holds other score names'):
+            run('--limit', '20', '--skip-accumulate', folder=scores)
+        assert _tree(scores) == before
+        with pytest.raises(FileNotFoundError, match='hist.npz'):
+            run('--limit', '20', '--skip-accumulate', folder=os.path.join(root, 'none'))
+        assert not os.path.exists(os.path.join(root, 'none'))             # nothing was created
+        for flag in ('--workers', '--resamples'):                         # refused at once, not after the pass over the dumps
+            with pytest.raises(ValueError, match=flag):
+                run(flag, '0', '--limit', '20', folder=os.path.join(root, 'fresh'))
+            assert not os.path.exists(os.path.join(root, 'fresh'))
+
+        # a run that stops half way leaves no meta.json or checks.md, so nothing looks finished, and no old sidecar
+        real, seen = CB.write_sidecars, []
+
+        def stop(*args, **kwargs):
+            seen.append(args)
+            raise RuntimeError('stopped on purpose')
+        CB.write_sidecars = stop
+        try:
+            with pytest.raises(RuntimeError, match='on purpose'):
+                run('--limit', '20', '--skip-accumulate')
+        finally:
+            CB.write_sidecars = real
+        samples_arg, _, _, _, folder_arg, workers_arg = seen[0]                # the samples, the output folder and --workers
+        assert len(samples_arg) == 2 and folder_arg == out and workers_arg == 2
+        assert {'meta.json', 'checks.md'}.isdisjoint(os.listdir(out)) and {'hist.npz', 'splits.tsv', 'metrics.tsv'} <= set(os.listdir(out))
+        assert not [p for p in glob.glob(os.path.join(samples, '*.npz')) if os.path.isfile(p)]    # (dir.npz is a folder)
+
+        # the output folder defaults to <dump-root>/center_boundary
+        dump = os.path.join(root, 'dump')
+        os.makedirs(os.path.join(dump, 'center_boundary'))
+        for name in os.listdir(ds['dump_root']):
+            os.symlink(os.path.join(ds['dump_root'], name), os.path.join(dump, name))
+        shutil.copy(hist, os.path.join(dump, 'center_boundary', 'hist.npz'))
+        with contextlib.redirect_stdout(_Recorder()):
+            assert CB.main(['--dump-root', dump, '--data-root', ds['data_root'], '--workers', '2', '--resamples', '20',
+                            '--limit', '20', '--skip-accumulate']) == 0
+        assert os.path.isfile(os.path.join(dump, 'center_boundary', 'meta.json'))
+        assert not os.path.exists(os.path.join(ds['dump_root'], 'center_boundary'))
+
+
+def test_sweep_check_rules():
+    sweep = (90.0, 30.0, 20.0)
+    assert CB.sweep_status({'auroc': 90.05, 'ap': 30.09, 'fpr95': 20.4}, sweep, tau=1e-3) == 'PASS'
+    assert CB.sweep_status({'auroc': 90.2, 'ap': 30.0, 'fpr95': 20.0}, sweep, tau=1e-3) == 'FAIL'
+    assert CB.sweep_status({'auroc': 90.0, 'ap': 30.0, 'fpr95': 25.0}, sweep, tau=5e-6) == 'EXEMPT'
+    assert CB.sweep_status({'auroc': 90.0, 'ap': 30.0, 'fpr95': 25.0}, sweep, tau=1e-5) == 'FAIL'
+    assert CB.sweep_status({'auroc': 90.0, 'ap': 30.0, 'fpr95': 25.0}, sweep, tau=None) == 'FAIL'
+    g = S.fine_edges('g')
+    n, j = len(g) - 1, int(np.flatnonzero(g == 1e-7)[0])
+    h_id, h_ood = np.zeros(n, np.int64), np.zeros(n, np.int64)
+    h_id[j - 300], h_ood[j - 100] = 40, 40                    # OOD above ID only below 1e-7
+    h_id[n - 1] = h_ood[n - 1] = 5
+    merged = CB.sweep_metrics(h_id, h_ood, 'g')
+    expect = S.ood_metrics(np.r_[h_id[:j].sum(), h_id[j:]], np.r_[h_ood[:j].sum(), h_ood[j:]])
+    assert all(np.isclose(merged[k], 100 * expect[k]) for k in expect)
+    assert merged['auroc'] < 100 * S.ood_metrics(h_id, h_ood)['auroc']
+    e_id, e_ood = np.zeros(50000, np.int64), np.zeros(50000, np.int64)
+    e_id[10], e_ood[20] = 40, 40                               # Energy bins are never merged
+    assert CB.sweep_metrics(e_id, e_ood, 'energy')['auroc'] == pytest.approx(100.0)
+
+    # --- beyond the brief: u merges like g, the guards, the status rules at their edges, and the rows of a dataset ---
+    u = S.fine_edges('u')
+    ju = int(np.flatnonzero(u == 1e-7)[0])
+    u_id, u_ood = np.zeros(len(u) - 1, np.int64), np.zeros(len(u) - 1, np.int64)
+    u_id[ju - 300], u_ood[ju - 100] = 40, 40
+    u_id[-1] = u_ood[-1] = 5
+    expect_u = S.ood_metrics(np.r_[u_id[:ju].sum(), u_id[ju:]], np.r_[u_ood[:ju].sum(), u_ood[ju:]])
+    assert CB.sweep_metrics(u_id, u_ood, 'u') == pytest.approx({k: 100 * v for k, v in expect_u.items()})
+    above_id, above_ood = np.zeros(n, np.int64), np.zeros(n, np.int64)
+    above_id[j - 1], above_ood[j] = 40, 40                     # OOD just above the edge 1e-7 stays above ID just below it
+    above_id[n - 1] = above_ood[n - 1] = 5
+    assert CB.sweep_metrics(above_id, above_ood, 'g')['auroc'] == pytest.approx(
+        100 * S.ood_metrics(above_id, above_ood)['auroc'])
+    with pytest.raises(ValueError):
+        CB.sweep_metrics(h_id, h_ood, 'u')                     # g's 8701 bins are not u's 13701
+    with pytest.raises(ValueError, match='kind'):
+        CB.sweep_metrics(e_id, e_ood, 'maxlogit')
+    base = {'auroc': 90.0, 'ap': 30.0, 'fpr95': 20.0}
+    for key, off in (('auroc', 0.11), ('ap', 0.11), ('fpr95', 0.51)):     # each metric on its own, both directions
+        for sign in (1, -1):
+            assert CB.sweep_status(dict(base, **{key: base[key] + sign * off}), sweep, tau=1e-3) == 'FAIL'
+            assert CB.sweep_status(dict(base, **{key: base[key] + sign * (off - 0.02)}), sweep, tau=1e-3) == 'PASS'
+    assert CB.sweep_status(dict(base, fpr95=20.5), sweep, tau=1e-3) == 'PASS'      # the tolerance itself is still within it
+    assert CB.sweep_status(dict(base, fpr95=19.5), sweep, tau=1e-3) == 'PASS'
+    nan = float('nan')
+    assert CB.sweep_status(dict(base, auroc=nan), sweep, tau=1e-3) == 'FAIL'       # a NaN is never a pass
+    assert CB.sweep_status(dict(base, auroc=nan), sweep, tau=None) == 'FAIL'
+    assert CB.sweep_status(dict(base, fpr95=99.0), sweep, tau=0.0) == 'EXEMPT'     # exempt whatever the differences
+    _check_compare_with_sweep(fx.accumulated_dataset())
+    print('test_sweep_check_rules passed')
+
+
+def test_checks_never_hide_fail():
+    items = [dict(name='alignment', status='PASS', detail='196 frames'),
+             dict(name='split list', status='FAIL', detail='3 splits, expected 33')]
+    with tempfile.TemporaryDirectory() as tmp:
+        assert CB.write_checks(os.path.join(tmp, 'checks.md'), items, []) == 1
+        with open(os.path.join(tmp, 'checks.md')) as fh:
+            text = fh.read()
+        assert 'Status: 1 FAIL' in text and '- FAIL split list: 3 splits, expected 33' in text
+    # --- beyond the brief: the file's layout and table, and every check on its own ---
+    ds = fx.accumulated_dataset()
+    _check_write_checks_file(ds)
+    _check_run_checks(ds)
+    print('test_checks_never_hide_fail passed')
+
+
+def test_out_dir_inside_data_is_refused():
+    with tempfile.TemporaryDirectory() as root:
+        data = os.path.join(root, 'data', 'dso')
+        os.makedirs(os.path.join(data, 'annotations'))
+        for bad in (data, os.path.join(data, 'cb'), os.path.join(data, 'annotations', 'x')):
+            with pytest.raises(ValueError):
+                CB.ensure_outside_data(bad, data)
+        os.symlink(data, os.path.join(root, 'link'))
+        with pytest.raises(ValueError):
+            CB.ensure_outside_data(os.path.join(root, 'link', 'cb'), data)
+        CB.ensure_outside_data(os.path.join(root, 'out'), data)
+    # --- beyond the brief: an annotation link, names that share a prefix, relative paths and the command line ---
+    _check_data_refusals(fx.analysed_dataset())
+    print('test_out_dir_inside_data_is_refused passed')
+
+
+def test_cli_end_to_end():
+    cb = fx.analysed_dataset()['cb_dir']
+    for name in ('hist.npz', 'splits.tsv', 'meta.json', 'metrics.tsv', 'bootstrap.tsv', 'verdict.tsv', 'checks.md'):
+        assert os.path.getsize(os.path.join(cb, name)) > 0
+    with open(os.path.join(cb, 'meta.json')) as fh:
+        meta = json.load(fh)
+    assert {'sets', 'blocks', 'bins', 'tau95', 'samples', 'splits', 'n_resamples', 'seed', 'limit', 'checks'} <= set(meta)
+    assert 0 < len(meta['samples']) == len(glob.glob(os.path.join(cb, 'samples', '*.npz')))
+    with open(os.path.join(cb, 'checks.md')) as fh:
+        checks = fh.read()
+    for line in ('- PASS alignment', '- PASS point counts', '- FAIL totals', '- FAIL split list', '- PASS samples'):
+        assert line in checks                                  # the fixture is not server A's data
+    # --- beyond the brief: what the files hold, counted again from the dumps ---
+    _check_cli_outputs(fx.analysed_dataset())
+    print('test_cli_end_to_end passed')
+
+
+def test_limit_run_and_skip_accumulate():
+    ds = fx.analysed_dataset()
+    with tempfile.TemporaryDirectory() as tmp:
+        args = ['--dump-root', ds['dump_root'], '--data-root', ds['data_root'], '--out-dir', tmp,
+                '--workers', '2', '--resamples', '20']
+        assert CB.main(args + ['--limit', '20']) == 0
+        with open(os.path.join(tmp, 'checks.md')) as fh:
+            checks = fh.read()
+        for name in ('totals', 'point counts', 'sweep'):
+            assert f'- NOT RUN {name}' in checks
+        with pytest.raises(ValueError, match='limit'):
+            CB.main(args + ['--skip-accumulate'])
+        acc = CB.load_hist(os.path.join(tmp, 'hist.npz'))
+        acc['score_names'] = ['flat-msp', 'flat-energy'] + ['s0'] * (len(acc['score_names']) - 2)
+        CB.save_hist(os.path.join(tmp, 'hist.npz'), acc)
+        with pytest.raises(ValueError, match='score'):
+            CB.main(args + ['--limit', '20', '--skip-accumulate'])
+    # --- beyond the brief: the printed lines, re-runs, refusals and a run that stops half way ---
+    _check_reruns(ds)
+    print('test_limit_run_and_skip_accumulate passed')
+
+
 if __name__ == '__main__':
     test_excluded_analyses_not_used()
     test_slug_and_label_lut()
@@ -1244,4 +1924,9 @@ if __name__ == '__main__':
     test_largest_object_and_window()
     test_outcome_codes()
     test_sidecars()
+    test_sweep_check_rules()
+    test_checks_never_hide_fail()
+    test_out_dir_inside_data_is_refused()
+    test_cli_end_to_end()
+    test_limit_run_and_skip_accumulate()
     print('ALL TESTS PASSED')

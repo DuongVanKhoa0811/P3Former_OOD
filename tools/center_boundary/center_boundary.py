@@ -95,6 +95,27 @@ thresholds:
   of every prediction view, which the PLY files and the website draw from. It
   takes each frame's arrays from ``analyse_frame``.
 
+The checks and the command line finish the tool. The checks are the gate before
+anyone reads the results, so a FAIL is never left out of ``checks.md``:
+
+* ``sweep_point_counts``, ``sweep_metrics``, ``sweep_status`` and
+  ``compare_with_sweep`` hold the histograms against the sweep logs, which
+  scored the same dumps;
+* ``run_checks`` runs the seven checks (alignment, totals, point counts, split
+  list, sweep, range, samples) and ``write_checks`` writes ``checks.md``;
+* ``ensure_outside_data`` refuses an output folder inside the data tree, and
+  ``write_meta`` writes ``meta.json``, the last file of a run;
+* ``main`` runs the whole pipeline, from the sweep logs to ``checks.md``:
+
+      python tools/center_boundary/center_boundary.py [--dump-root DIR]
+          [--data-root DIR] [--out-dir DIR] [--workers N] [--limit N]
+          [--resamples 1000] [--skip-accumulate]
+
+  ``--limit N`` runs the first N // 2 frames of each set (a smoke run), and
+  ``--skip-accumulate`` redoes everything after the pass over the dumps from
+  the ``hist.npz`` of an earlier run. The output folder defaults to
+  ``<dump-root>/center_boundary``.
+
 The tool runs many worker processes, so each keeps its math libraries to one
 thread. The settings below come before numpy is imported.
 """
@@ -103,10 +124,13 @@ import os
 for _name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ.setdefault(_name, '1')
 
+import argparse  # noqa: E402
 import contextlib  # noqa: E402
+import json  # noqa: E402
 import multiprocessing  # noqa: E402
 import os.path as osp  # noqa: E402
 import pickle  # noqa: E402
+import re  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 from concurrent.futures import ProcessPoolExecutor, as_completed  # noqa: E402
@@ -212,6 +236,35 @@ COLOURS = {'id': '#2CA02C', 'ood': '#1A5FD0', 'ignored': '#BDBDBD',
 
 _CHUNK = 65536  # points per chunk in frame_scores
 _INT32_LIMIT = 2 ** 31  # block_hist is int32: a count must stay below this
+
+# The command line and its checks (see run_checks). DUMP_ROOT and DATA_ROOT
+# are the defaults on server A, relative to the repo root.
+DUMP_ROOT = 'work_dirs/p3former_2xb1_3x_dso_ood_dump'
+DATA_ROOT = 'data/dso'
+# The frames and points in the two dump logs, and the split list as it was
+# checked on 2026-10-24: 33 splits from s0.1.3.5.10.16 to
+# s6.8.13.14.15.20.21.22. A fixture that is not server A's data fails both.
+EXPECTED_TOTALS = {'test': (2625, 1123003311), 'cetran': (980, 295519481)}
+EXPECTED_SPLITS = (33, 's0.1.3.5.10.16', 's6.8.13.14.15.20.21.22')
+# The metrics of a score must agree with the sweep logs' row within these
+# tolerances (percentage points), once the g and u bins below
+# SWEEP_MERGE_BELOW are merged into one: the sweep scored in float32 and cannot
+# order the points under about 1e-7. A score whose tau95 is below
+# SWEEP_EXEMPT_TAU is listed but not held to the tolerances, because the
+# sweep's float32 rounding moves points by more than 0.6% of such a threshold.
+SWEEP_TOL = {'auroc': 0.1, 'ap': 0.1, 'fpr95': 0.5}
+_METRICS = tuple(SWEEP_TOL)  # auroc, ap, fpr95: the order of a sweep log row
+SWEEP_MERGE_BELOW = 1e-7
+SWEEP_EXEMPT_TAU = 1e-5
+# Under this share of any g or u score's OOD points may fall in the bottom bin
+# [0, 1e-40), which cannot tell its points apart.
+BOTTOM_BIN_MAX_SHARE = 0.01
+MAX_SAMPLES = 14
+SEED = 0  # of the bootstrap
+CHECK_STATUSES = ('PASS', 'FAIL', 'EXEMPT', 'NOT RUN')
+# The line of a sweep log that holds the ID and OOD point counts.
+_POINT_COUNTS = re.compile(
+    r'Point-level OOD evaluation: (\d+) ID points, (\d+) OOD points')
 
 
 class AlignmentError(ValueError):
@@ -1638,3 +1691,703 @@ def write_sidecars(samples: Sequence[Dict], frames: Sequence[Dict],
             return list(executor.map(_sidecar_task, tasks))
     finally:
         _WORKER.clear()
+
+
+# ------------------------------------------------------------------ checks
+def sweep_point_counts(dump_root: str) -> Dict[str, Tuple[int, int]]:
+    """The (ID, OOD) point counts of each set, from its random sweep's log.
+
+    ``<dump_root>/bipartitions<sfx>/bipartitions.log`` (the second of the two
+    logs of ``sweep_logs``) prints ``Point-level OOD evaluation: <n> ID
+    points, <n> OOD points (...)``. The result maps ``'cetran'``, ``'test'``
+    and ``'test_cetran'`` to the two counts. A log without that line raises
+    ``ValueError`` naming it, and a missing log ``FileNotFoundError``.
+    """
+    counts = {}
+    for set_key in SET_LOG_SUFFIX:
+        path = sweep_logs(dump_root, set_key)[1]
+        with open(path) as fh:
+            for line in fh:
+                found = _POINT_COUNTS.search(line)
+                if found:
+                    counts[set_key] = (int(found.group(1)),
+                                       int(found.group(2)))
+                    break
+        if set_key not in counts:
+            raise ValueError(
+                f"{path} has no 'Point-level OOD evaluation: <n> ID points, "
+                "<n> OOD points' line")
+    return counts
+
+
+def sweep_metrics(hist_id: np.ndarray, hist_ood: np.ndarray,
+                  kind: str) -> Dict[str, float]:
+    """AUROC, AP and FPR@95 in percent, as the sweep logs can resolve them.
+
+    ``hist_id`` and ``hist_ood`` are the fine histograms of one score of the
+    given ``kind`` (``'g'``, ``'u'`` or ``'energy'``). For ``g`` and ``u`` the
+    bins below ``SWEEP_MERGE_BELOW`` are merged into one first, since the
+    sweep scored in float32 and cannot order those points. Energy is not
+    merged. A histogram that does not fit the kind's bins, or an unknown kind,
+    raises ``ValueError``.
+    """
+    if kind in ('g', 'u'):
+        edges = S.fine_edges(kind)
+        hist_id, _ = S.merge_below(hist_id, edges, SWEEP_MERGE_BELOW)
+        hist_ood, _ = S.merge_below(hist_ood, edges, SWEEP_MERGE_BELOW)
+    elif kind != 'energy':
+        raise ValueError(
+            f"unknown score kind {kind!r}, expected 'g', 'u' or 'energy'")
+    return {name: 100 * value
+            for name, value in S.ood_metrics(hist_id, hist_ood).items()}
+
+
+def sweep_status(ours: Mapping[str, float],
+                 sweep: Tuple[float, float, float],
+                 tau: Optional[float]) -> str:
+    """How one score's metrics compare with the sweep log's row.
+
+    ``ours`` holds ``auroc``, ``ap`` and ``fpr95`` in percent
+    (``sweep_metrics``), ``sweep`` the logged AUROC, AP and FPR@95, and
+    ``tau`` the score's tau95, or ``None`` for Energy, whose tau95 is not a
+    probability and has no exemption.
+
+    * ``'EXEMPT'``: tau95 is below ``SWEEP_EXEMPT_TAU``. The row is listed with
+      its differences but not held to the tolerances;
+    * ``'PASS'``: every difference is at most its ``SWEEP_TOL``;
+    * ``'FAIL'`` otherwise. A NaN fails, since the comparison is positive.
+    """
+    if tau is not None and tau < SWEEP_EXEMPT_TAU:
+        return 'EXEMPT'
+    for name, logged in zip(_METRICS, sweep):
+        if not abs(ours[name] - logged) <= SWEEP_TOL[name]:
+            return 'FAIL'
+    return 'PASS'
+
+
+def compare_with_sweep(hists: Mapping[str, Mapping[str, np.ndarray]],
+                       splits: List[Dict], tau: Mapping[str, np.ndarray],
+                       dump_root: str) -> List[Dict]:
+    """Hold every score of every set against the set's sweep logs.
+
+    ``hists`` is ``set_hists(acc)`` and ``tau`` the ``tau`` of ``summarise``:
+    for each set an array in score order (flat MSP, flat Energy, then the
+    splits), so that score k has ``tau[set][k]``. A set's logs are read with
+    ``parse_logs`` (``sweep_logs``). Flat MSP is compared with the row ``msp``,
+    flat Energy with ``energy`` and the split ``s`` with ``<s>_group_msp``; a
+    row that the logs lack gives NaN and so a FAIL.
+
+    Returns one row for each set of ``SET_KEYS`` and each score, in that
+    order. A row holds ``set``, ``score``, ``sweep_key``, our ``auroc``,
+    ``ap`` and ``fpr95`` (``sweep_metrics``, percent), the logged
+    ``sweep_auroc``, ``sweep_ap`` and ``sweep_fpr95``, the differences
+    ``d_auroc``, ``d_ap`` and ``d_fpr95`` (ours minus the sweep's), ``tau95``
+    of the score, and ``status`` (``sweep_status``; Energy gets ``None`` for
+    tau95).
+    """
+    axis = S.score_axis([split['name'] for split in splits])
+    names, kinds, offsets = axis['names'], axis['kinds'], axis['offsets']
+    nan = float('nan')
+    rows = []
+    for set_key in SET_KEYS:
+        logged = sha.parse_logs(sweep_logs(dump_root, set_key))
+        for k, name in enumerate(names):
+            pair = _subset_hists(
+                hists[set_key], slice(int(offsets[k]), int(offsets[k + 1])))
+            ours = sweep_metrics(pair['all'][S.ID], pair['all'][S.OOD],
+                                 kinds[k])
+            sweep_key = (('msp', 'energy')[k] if k < 2
+                         else f'{name}_group_msp')
+            reference = logged.get(sweep_key, (nan, nan, nan))
+            score_tau = float(tau[set_key][k])
+            row = dict(set=set_key, score=name, sweep_key=sweep_key)
+            row.update({metric: ours[metric] for metric in _METRICS})
+            row.update({'sweep_' + metric: reference[i]
+                        for i, metric in enumerate(_METRICS)})
+            row.update({'d_' + metric: ours[metric] - reference[i]
+                        for i, metric in enumerate(_METRICS)})
+            row['tau95'] = score_tau
+            row['status'] = sweep_status(
+                ours, reference, None if kinds[k] == 'energy' else score_tau)
+            rows.append(row)
+    return rows
+
+
+def ensure_outside_data(path: str, data_root: str) -> None:
+    """Raise ``ValueError`` if writing to ``path`` would be under the data.
+
+    ``path`` is refused when its real path (``os.path.realpath``, so a
+    symlink is followed) is the real path of ``data_root`` or of
+    ``<data_root>/annotations``, or lies inside either. The annotation folder
+    is usually a link to the dataset's own tree, so a path that resolves into
+    that tree is refused too. ``path`` does not have to exist.
+    """
+    target = osp.realpath(path)
+    for protected in (data_root, osp.join(data_root, 'annotations')):
+        root = osp.realpath(protected)
+        if osp.commonpath([target, root]) == root:
+            raise ValueError(
+                f"{path} is inside the data folder {protected} (it resolves "
+                f'to {target}); this tool never writes under the data: '
+                'choose another --out-dir')
+
+
+def _set_totals(acc: Mapping[str, np.ndarray]) -> Dict[str, Dict[str, int]]:
+    """Frames, points and point counts of each set of ``SET_KEYS``.
+
+    ``acc`` is the result of ``accumulate``. The counts add up the per-frame
+    counts: ``frames``, ``points``, ``n_id``, ``n_ood``, ``n_ignored`` and
+    ``boundary_id`` / ``boundary_ood``, the boundary points of each label.
+    ``test_cetran`` is the sum of ``test`` and ``cetran``.
+    """
+    per_frame = dict(
+        points='frame_n_points', n_id='frame_n_id', n_ood='frame_n_ood',
+        n_ignored='frame_n_ignored', boundary_id='frame_n_boundary_id',
+        boundary_ood='frame_n_boundary_ood')
+    totals = {}
+    for index, key in enumerate(SETS):
+        in_set = acc['frame_set'] == index
+        totals[key] = dict(
+            frames=int(np.count_nonzero(in_set)),
+            **{name: int(acc[source][in_set].sum())
+               for name, source in per_frame.items()})
+    totals['test_cetran'] = {
+        name: totals['test'][name] + totals['cetran'][name]
+        for name in totals['test']}
+    return totals
+
+
+def _listing(parts: Sequence[str], limit: int = 6) -> str:
+    """The first ``limit`` parts joined by ', ', then '...' if more follow."""
+    text = ', '.join(parts[:limit])
+    return text + ', ...' if len(parts) > limit else text
+
+
+def _check_alignment(acc: Mapping[str, np.ndarray]) -> Tuple[str, str]:
+    """Every frame was aligned with its PLY: the run stops at one that is not.
+
+    So reaching the checks means that all of them were, and what is left to
+    see is that every frame was counted: each has points, and its ID, OOD and
+    ignored points add up to them.
+    """
+    n_frames = len(acc['frame_sample_id'])
+    points = acc['frame_n_points']
+    parts = acc['frame_n_id'] + acc['frame_n_ood'] + acc['frame_n_ignored']
+    empty = int(np.count_nonzero(points == 0))
+    off = int(np.count_nonzero(parts != points))
+    if n_frames == 0 or empty or off:
+        return 'FAIL', (
+            f'{n_frames} frames, {empty} without points, {off} whose ID, OOD '
+            'and ignored points do not add up to their points')
+    return 'PASS', (f'{n_frames} frames, {int(points.sum())} points: every '
+                    'dump lines up with its PLY (the run stops at the first '
+                    'frame that does not)')
+
+
+def _check_totals(totals: Mapping[str, Mapping[str, int]],
+                  expected: Mapping[str, Tuple[int, int]]) -> Tuple[str, str]:
+    """The frames and points of each set against the dump logs'."""
+    parts, ok = [], True
+    for key, (frames, points) in expected.items():
+        text = (f"{key} {totals[key]['frames']} frames, "
+                f"{totals[key]['points']} points")
+        if (totals[key]['frames'], totals[key]['points']) != (frames, points):
+            ok = False
+            text += f' (expected {frames} frames, {points} points)'
+        parts.append(text)
+    return ('PASS' if ok else 'FAIL'), '; '.join(parts)
+
+
+def _check_point_counts(totals: Mapping[str, Mapping[str, int]],
+                        logged: Mapping[str, Tuple[int, int]]
+                        ) -> Tuple[str, str]:
+    """The ID and OOD points of each set against the sweep logs'."""
+    parts, ok = [], True
+    for key, (n_id, n_ood) in logged.items():
+        text = f"{key} {totals[key]['n_id']} / {totals[key]['n_ood']}"
+        if (totals[key]['n_id'], totals[key]['n_ood']) != (n_id, n_ood):
+            ok = False
+            text += f' (the sweep log has {n_id} / {n_ood})'
+        parts.append(text)
+    return ('PASS' if ok else 'FAIL'), 'ID / OOD points: ' + '; '.join(parts)
+
+
+def _check_split_list(splits: Sequence[Dict],
+                      expected: Tuple[int, str, str]) -> Tuple[str, str]:
+    """The number of splits, and the first and last of them."""
+    names = [split['name'] for split in splits]
+    first, last = (names[0], names[-1]) if names else ('-', '-')
+    want_n, want_first, want_last = expected
+    if (len(names), first, last) == (want_n, want_first, want_last):
+        return 'PASS', f'{len(names)} splits, from {first} to {last}'
+    return 'FAIL', (f'{len(names)} splits, from {first} to {last}, expected '
+                    f'{want_n}, from {want_first} to {want_last}')
+
+
+def _check_sweep(rows: Sequence[Dict]) -> Tuple[str, str]:
+    """FAIL if any row of the comparison with the sweep logs fails."""
+    tally = {status: sum(row['status'] == status for row in rows)
+             for status in ('PASS', 'EXEMPT', 'FAIL')}
+    detail = (f"{len(rows)} rows, {tally['PASS']} PASS, {tally['EXEMPT']} "
+              f'EXEMPT (tau95 below {SWEEP_EXEMPT_TAU:g}), '
+              f"{tally['FAIL']} FAIL")
+    failed = [f"{row['set']}/{row['score']}" for row in rows
+              if row['status'] == 'FAIL']
+    if failed:
+        detail += '; failing: ' + _listing(failed)
+    return ('FAIL' if failed else 'PASS'), detail
+
+
+def _check_range(acc: Mapping[str, np.ndarray], splits: Sequence[Dict],
+                 hists: Mapping[str, Mapping[str, np.ndarray]]
+                 ) -> Tuple[str, str]:
+    """No Energy value outside its bins, and few OOD points in the bottom bin.
+
+    Under ``BOTTOM_BIN_MAX_SHARE`` of the OOD points of any g or u score, on
+    any set, may fall in the bin [0, 1e-40), where scores cannot be told apart.
+    A NaN share (a score with no OOD point at all) fails.
+    """
+    axis = S.score_axis([split['name'] for split in splits])
+    names, kinds, offsets = axis['names'], axis['kinds'], axis['offsets']
+    problems = []
+    outside = [int(n) for n in acc['energy_out']]
+    for key, n_out in zip(SETS, outside):
+        if n_out:
+            problems.append(f'{n_out} Energy values outside their bins on '
+                            f'{key}')
+    shares = {}  # (set, score) -> share of its OOD points in the bottom bin
+    for key in SET_KEYS:
+        ood = hists[key]['region'][S.OOD].sum(axis=0)
+        for k, kind in enumerate(kinds):
+            if kind == 'energy':
+                continue
+            total = int(ood[offsets[k]:offsets[k + 1]].sum())
+            share = int(ood[offsets[k]]) / total if total else float('nan')
+            shares[key, names[k]] = share
+            if not share < BOTTOM_BIN_MAX_SHARE:
+                problems.append(f'{share:.2%} of the OOD points of {names[k]} '
+                                f'on {key} are in [0, 1e-40)')
+    if problems:
+        return 'FAIL', _listing(problems)
+    energy = ', '.join(f'{n} on {key}' for key, n in zip(SETS, outside))
+    (key, name), most = max(shares.items(), key=lambda item: item[1])
+    bottom = (f'at most {most:.4%} of the OOD points of a g or u score in '
+              f'[0, 1e-40) ({name} on {key})' if most > 0 else
+              'no OOD point of a g or u score in [0, 1e-40)')
+    return 'PASS', f'Energy values outside their bins: {energy}; {bottom}'
+
+
+def _check_samples(samples: Sequence[Dict],
+                   sidecars: Sequence[str]) -> Tuple[str, str]:
+    """At most ``MAX_SAMPLES`` samples, and a sidecar file for each."""
+    problems = []
+    if not samples:
+        problems.append('no sample frames')
+    if len(samples) > MAX_SAMPLES:
+        problems.append(f'{len(samples)} samples, more than {MAX_SAMPLES}')
+    if len(sidecars) != len(samples):
+        problems.append(f'{len(sidecars)} sidecars for {len(samples)} '
+                        'samples')
+    else:
+        for sample, path in zip(samples, sidecars):
+            if osp.basename(path) != sidecar_name(sample) + '.npz':
+                problems.append(f"{path} is not the sidecar of sample "
+                                f"{sample['rank']}")
+            elif not osp.isfile(path) or osp.getsize(path) == 0:
+                problems.append(f'{path} is missing or empty')
+    if problems:
+        return 'FAIL', _listing(problems)
+    return 'PASS', (f'{len(samples)} samples (at most {MAX_SAMPLES}), '
+                    f'{len(sidecars)} sidecars')
+
+
+def run_checks(acc: Mapping[str, np.ndarray], splits: List[Dict],
+               hists: Mapping[str, Mapping[str, np.ndarray]],
+               tau: Mapping[str, np.ndarray], samples: Sequence[Dict],
+               sidecars: Sequence[str], dump_root: str, limited: bool,
+               expected_totals: Mapping[str, Tuple[int, int]] = (
+                   EXPECTED_TOTALS),
+               expected_splits: Tuple[int, str, str] = EXPECTED_SPLITS
+               ) -> Tuple[List[Dict], List[Dict]]:
+    """Run the checks. Returns ``(items, sweep_rows)``.
+
+    ``acc`` is the result of ``accumulate`` or ``load_hist``, ``hists`` its
+    ``set_hists``, ``tau`` the ``tau`` of ``summarise``, and ``samples`` and
+    ``sidecars`` those of ``select_samples`` and ``write_sidecars``.
+    ``limited`` is true for a ``--limit`` run, which covers part of the sets.
+
+    Each item has ``name``, ``status`` (one of ``CHECK_STATUSES``) and
+    ``detail``. In this order:
+
+    * ``alignment``: every frame was counted (see ``_check_alignment``);
+    * ``totals``: the frames and points of each set against
+      ``expected_totals``;
+    * ``point counts``: the ID and OOD points of each set against the
+      ``sweep_point_counts`` of the sweep logs;
+    * ``split list``: the number of splits and the first and last, against
+      ``expected_splits``;
+    * ``sweep``: the metrics against the sweep logs (``compare_with_sweep``).
+      It fails if any row fails;
+    * ``range``: no Energy value outside its bins, and under
+      ``BOTTOM_BIN_MAX_SHARE`` of the OOD points of any g or u score in the
+      bottom bin;
+    * ``samples``: at most ``MAX_SAMPLES``, one sidecar file each.
+
+    A ``--limit`` run does not cover the sets, so ``totals``, ``point counts``
+    and ``sweep`` are ``NOT RUN`` and ``sweep_rows`` is empty. Otherwise
+    ``sweep_rows`` is the result of ``compare_with_sweep``.
+    """
+    totals = _set_totals(acc)
+    not_run = ('NOT RUN', '--limit run: this check needs the whole sets')
+    items = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        items.append(dict(name=name, status=status, detail=detail))
+
+    add('alignment', *_check_alignment(acc))
+    add('totals', *(not_run if limited
+                    else _check_totals(totals, expected_totals)))
+    add('point counts', *(not_run if limited else _check_point_counts(
+        totals, sweep_point_counts(dump_root))))
+    add('split list', *_check_split_list(splits, expected_splits))
+    sweep_rows = []
+    if limited:
+        add('sweep', *not_run)
+    else:
+        sweep_rows = compare_with_sweep(hists, splits, tau, dump_root)
+        add('sweep', *_check_sweep(sweep_rows))
+    add('range', *_check_range(acc, splits, hists))
+    add('samples', *_check_samples(samples, sidecars))
+    return items, sweep_rows
+
+
+_SWEEP_COLUMNS = ('set', 'score', 'sweep key', 'AUROC', 'sweep', 'diff', 'AP',
+                  'sweep', 'diff', 'FPR@95', 'sweep', 'diff', 'tau95',
+                  'status')
+
+
+def _sweep_table(rows: Sequence[Dict]) -> List[str]:
+    """The Markdown table of the comparison with the sweep logs."""
+    lines = ['| ' + ' | '.join(_SWEEP_COLUMNS) + ' |',
+             '|' + ' --- |' * len(_SWEEP_COLUMNS)]
+    for row in rows:
+        cells = [row['set'], row['score'], row['sweep_key']]
+        for metric in _METRICS:
+            cells += ['%.3f' % row[metric], '%.2f' % row['sweep_' + metric],
+                      '%+.3f' % row['d_' + metric]]
+        cells += ['%.4g' % row['tau95'], row['status']]
+        lines.append('| ' + ' | '.join(cells) + ' |')
+    return lines
+
+
+def write_checks(path: str, items: Sequence[Dict],
+                 sweep_rows: Sequence[Dict]) -> int:
+    """Write ``checks.md`` and return the number of FAIL items.
+
+    The first line is ``# Center/boundary checks``. Then comes
+    ``Status: ALL PASS`` or ``Status: <n> FAIL (read nothing else until this
+    is understood)``, with n the number of items whose status is ``FAIL``;
+    ``NOT RUN`` and ``EXEMPT`` are not FAILs. Then there is one line for each
+    item, ``- <STATUS> <name>: <detail>``, and, when there are sweep rows, a
+    table of all of them with the differences and tau95, the failing rows
+    included. An item with a status other than ``CHECK_STATUSES`` raises
+    ``ValueError``, so that a misspelt FAIL cannot pass as no FAIL. The file is
+    written under a temporary name and moved into place.
+    """
+    for item in items:
+        if item['status'] not in CHECK_STATUSES:
+            raise ValueError(f"check {item['name']!r} has the status "
+                             f"{item['status']!r}, expected one of "
+                             f'{list(CHECK_STATUSES)}')
+    n_fail = sum(item['status'] == 'FAIL' for item in items)
+    status = ('ALL PASS' if n_fail == 0 else f'{n_fail} FAIL (read nothing '
+              'else until this is understood)')
+    lines = ['# Center/boundary checks', '', f'Status: {status}', '']
+    lines += [f"- {item['status']} {item['name']}: {item['detail']}"
+              for item in items]
+    if sweep_rows:
+        tolerances = ', '.join(f'{SWEEP_TOL[m]:g} {label}' for m, label in (
+            ('auroc', 'AUROC'), ('ap', 'AP'), ('fpr95', 'FPR@95')))
+        lines += [
+            '', '## Against the sweep logs', '',
+            'The whole-set AUROC, AP and FPR@95 of each score, in percent '
+            '(ours), against the same row of the set\'s sweep logs (sweep). '
+            f'The g and u bins below {SWEEP_MERGE_BELOW:g} are merged into '
+            f'one first. A row passes within {tolerances}; a row with tau95 '
+            f'below {SWEEP_EXEMPT_TAU:g} is exempt. Energy is never exempt.',
+            ''] + _sweep_table(sweep_rows)
+    temporary = path + '.tmp'
+    with open(temporary, 'w') as fh:
+        fh.write('\n'.join(lines) + '\n')
+    os.replace(temporary, path)
+    return n_fail
+
+
+def _sidecar_window(path: str) -> Tuple[Dict[str, float], int]:
+    """The close-up window and the number of points of a sidecar."""
+    with open(path, 'rb') as fh, np.load(fh) as sidecar:
+        cx, cy, h = (float(x) for x in sidecar['window'])
+        return dict(cx=cx, cy=cy, h=h), int(sidecar['xyz'].shape[0])
+
+
+def write_meta(out_dir: str, acc: Mapping[str, np.ndarray],
+               splits: List[Dict], summary: Mapping[str, object],
+               samples: Sequence[Dict], n_fail: int,
+               args: argparse.Namespace) -> None:
+    """Write ``meta.json`` in ``out_dir``, the last file of a run.
+
+    ``acc`` is the result of ``accumulate`` or ``load_hist``, ``summary`` that
+    of ``summarise``, ``samples`` that of ``select_samples`` (their sidecars
+    are read from ``<out_dir>/samples/``), ``n_fail`` the result of
+    ``write_checks`` and ``args`` the parsed command line (``resamples`` and
+    ``limit``). The keys, in this order:
+
+    * ``sets``: for each set of ``SET_KEYS``, the ``frames``, ``points``,
+      ``n_id``, ``n_ood`` and ``n_ignored`` points, ``boundary_share_id`` and
+      ``boundary_share_ood`` (the share of each label's points that are
+      boundary points) and ``frames_per_sequence``;
+    * ``blocks``: for each set, ``n_blocks`` and ``blocks_per_sequence``;
+    * ``bins``: ``kinds`` (the number of fine bins and the first and last edge
+      of ``g``, ``u`` and ``energy``), the ``offsets`` of the scores on the
+      bin axis, ``n_bins`` in all and ``coarse_bins``, the number of coarse
+      bins of the KL divergences for each set and score;
+    * ``tau95``: tau95 for each set and score, ``{set: {score: value}}``;
+    * ``score_names`` and ``splits`` (``name``, ``ids``, ``names``,
+      ``improvement`` and ``worst`` of each);
+    * ``samples``: each item of ``samples`` with its ``sidecar`` (the path
+      relative to ``out_dir``), the close-up ``window`` (``cx``, ``cy``,
+      ``h``) and ``n_points``;
+    * ``n_resamples``, ``seed``, ``limit`` (null for none) and ``checks``
+      (``n_fail``).
+
+    The file is written under a temporary name and moved into place. NaN would
+    make it invalid JSON, so it raises ``ValueError`` instead.
+    """
+    axis = S.score_axis([split['name'] for split in splits])
+    names, offsets = axis['names'], axis['offsets']
+    totals = _set_totals(acc)
+    sets, blocks = {}, {}
+    for key in SET_KEYS:
+        mask_frames = (np.ones(len(acc['frame_set']), dtype=bool)
+                       if key == 'test_cetran'
+                       else acc['frame_set'] == SETS.index(key))
+        per_sequence = {}
+        for sample_id in acc['frame_sample_id'][mask_frames]:
+            sequence = str(sample_id).rsplit('/', 1)[0]
+            per_sequence[sequence] = per_sequence.get(sequence, 0) + 1
+        total = totals[key]
+        sets[key] = dict(
+            frames=total['frames'], points=total['points'],
+            n_id=total['n_id'], n_ood=total['n_ood'],
+            n_ignored=total['n_ignored'],
+            boundary_share_id=total['boundary_id'] / total['n_id'],
+            boundary_share_ood=total['boundary_ood'] / total['n_ood'],
+            frames_per_sequence=per_sequence)
+        mask_blocks = (np.ones(len(acc['block_set']), dtype=bool)
+                       if key == 'test_cetran'
+                       else acc['block_set'] == SETS.index(key))
+        per_sequence = {}
+        for sequence in map(str, acc['block_sequence'][mask_blocks]):
+            per_sequence[sequence] = per_sequence.get(sequence, 0) + 1
+        blocks[key] = dict(n_blocks=int(np.count_nonzero(mask_blocks)),
+                           blocks_per_sequence=per_sequence)
+    bins = dict(
+        kinds={kind: dict(n_bins=len(S.fine_edges(kind)) - 1,
+                          first_edge=float(S.fine_edges(kind)[0]),
+                          last_edge=float(S.fine_edges(kind)[-1]))
+               for kind in ('g', 'u', 'energy')},
+        offsets=[int(x) for x in offsets], n_bins=int(offsets[-1]),
+        coarse_bins={key: {name: len(summary['cuts'][key][k]) - 1
+                           for k, name in enumerate(names)}
+                     for key in SET_KEYS})
+    tau95 = {key: {name: float(summary['tau'][key][k])
+                   for k, name in enumerate(names)} for key in SET_KEYS}
+    split_records = [
+        dict(name=split['name'], ids=[int(c) for c in split['ids']],
+             names=list(split['names']),
+             improvement={key: float(value)
+                          for key, value in split['improvement'].items()},
+             worst=float(split['worst'])) for split in splits]
+    sample_records = []
+    for sample in samples:
+        name = sidecar_name(sample) + '.npz'
+        window, n_points = _sidecar_window(osp.join(out_dir, 'samples', name))
+        sample_records.append(dict(
+            sample, sidecar=f'samples/{name}', window=window,
+            n_points=n_points))
+    meta = dict(
+        sets=sets, blocks=blocks, bins=bins, tau95=tau95,
+        score_names=[str(name) for name in acc['score_names']],
+        splits=split_records, samples=sample_records,
+        n_resamples=int(args.resamples), seed=SEED,
+        limit=None if args.limit is None else int(args.limit),
+        checks=dict(n_fail=int(n_fail)))
+    path = osp.join(out_dir, 'meta.json')
+    temporary = path + '.tmp'
+    with open(temporary, 'w') as fh:
+        json.dump(meta, fh, indent=2, allow_nan=False)
+        fh.write('\n')
+    os.replace(temporary, path)
+
+
+# ------------------------------------------------------------ command line
+def _load_matching_hist(path: str, splits: List[Dict], frames: List[Dict],
+                        limit: Optional[int]) -> Dict:
+    """Load ``hist.npz`` for ``--skip-accumulate``, if it fits this run.
+
+    It must hold the scores of these splits, the same ``limit`` and the same
+    frames in the same order (set and sample id), or ``ValueError`` says which.
+    Otherwise the tables would mix two runs without a word. A missing file
+    raises ``FileNotFoundError``.
+    """
+    if not osp.isfile(path):
+        raise FileNotFoundError(
+            f'--skip-accumulate needs {path}, which does not exist')
+    acc = load_hist(path)
+    names = S.score_axis([split['name'] for split in splits])['names']
+    have = [str(name) for name in acc['score_names']]
+    if have != names:
+        raise ValueError(
+            f'hist.npz holds other score names ({len(have)} scores, these '
+            f'splits give {len(names)}), so it was made for other splits: '
+            'run without --skip-accumulate')
+    want = -1 if limit is None else int(limit)
+    if acc['limit'] != want:
+        raise ValueError(
+            f"hist.npz was made with limit {acc['limit']} (-1 is no limit) "
+            f'but this run has limit {want}: pass the same --limit or run '
+            'without --skip-accumulate')
+    seen = list(zip(acc['frame_set'].tolist(),
+                    (str(sample_id) for sample_id in acc['frame_sample_id'])))
+    asked = [(SETS.index(frame['set']), frame['sample_id'])
+             for frame in frames]
+    if seen != asked:
+        raise ValueError(
+            f'hist.npz holds other frames ({len(seen)} against the '
+            f'{len(asked)} of this run, or in another order): it was made '
+            'from other dumps; run without --skip-accumulate')
+    return acc
+
+
+def _remove_stale_sidecars(samples_dir: str) -> None:
+    """Remove the ``*.npz`` files directly inside ``samples_dir``, if any.
+
+    A re-run into the same folder would otherwise leave the sidecars of the
+    earlier run beside the new ones. Nothing else in the folder is touched.
+    """
+    if not osp.isdir(samples_dir):
+        return
+    for name in os.listdir(samples_dir):
+        path = osp.join(samples_dir, name)
+        if name.endswith('.npz') and osp.isfile(path):
+            os.remove(path)
+
+
+def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description='Center or boundary: measure where ID and OOD scores '
+                    'separate better, from the logit dumps and their PLYs. '
+                    'Writes hist.npz, splits.tsv, metrics.tsv, '
+                    'bootstrap.tsv, verdict.tsv, samples/, checks.md and '
+                    'meta.json (last).')
+    parser.add_argument('--dump-root', default=DUMP_ROOT,
+                        help='the folder of the logit dumps and sweep logs '
+                             '(default: %(default)s)')
+    parser.add_argument('--data-root', default=DATA_ROOT,
+                        help='the folder of the info pkls and PLY '
+                             'annotations, only read (default: %(default)s)')
+    parser.add_argument('--out-dir', default=None,
+                        help='the output folder (default: '
+                             '<dump-root>/center_boundary). It must not be '
+                             'inside the data')
+    parser.add_argument('--workers', type=int,
+                        default=min(16, os.cpu_count() or 1),
+                        help='worker processes (default: %(default)s)')
+    parser.add_argument('--limit', type=int, default=None,
+                        help='a smoke run on the first LIMIT // 2 frames of '
+                             'each set (at least 2)')
+    parser.add_argument('--resamples', type=int, default=1000,
+                        help='bootstrap resamples (default: %(default)s)')
+    parser.add_argument('--skip-accumulate', action='store_true',
+                        help='load hist.npz from the output folder instead '
+                             'of reading the dumps. It must come from the '
+                             'same splits, limit and frames')
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """The command line: the whole analysis, from the sweep logs to meta.json.
+
+    In this order: ``ensure_outside_data`` on the output folder (before
+    anything is created); the splits (``robust_splits``) and the frames
+    (``list_frames``), with a first line such as ``3605 frames (2625 test, 980
+    cetran), 73 blocks, 33 splits, 16 workers``; ``accumulate`` and
+    ``save_hist``, or with ``--skip-accumulate`` ``load_hist``, which refuses
+    a ``hist.npz`` made for other splits, another ``--limit`` or other frames
+    with ``ValueError`` and touches nothing; ``summarise``; the sample frames
+    (``select_samples`` of ``frame_table``) and ``write_sidecars``;
+    ``run_checks`` and ``write_checks``; and ``write_meta``, last.
+
+    Before it writes, the ``meta.json`` and ``checks.md`` of an earlier run in
+    the folder are removed, and so are the old ``*.npz`` files in ``samples/``,
+    so that a run that stops half way leaves no sign of a finished one. It
+    returns 0 even when checks FAIL, after printing ``checks: <p> PASS, <f>
+    FAIL, <e> EXEMPT, <n> NOT RUN`` (the counts are of the seven checks).
+    """
+    args = _parse_args(argv)
+    out_dir = args.out_dir or osp.join(args.dump_root, 'center_boundary')
+    ensure_outside_data(out_dir, args.data_root)
+    if args.workers < 1:
+        raise ValueError(f'--workers must be at least 1, got {args.workers}')
+    if args.resamples < 1:
+        raise ValueError(
+            f'--resamples must be at least 1, got {args.resamples}')
+    start = time.perf_counter()
+    splits = robust_splits(args.dump_root)
+    frames = list_frames(args.dump_root, args.data_root, args.limit)
+    per_set = ', '.join(
+        f"{sum(frame['set'] == key for frame in frames)} {key}"
+        for key in SETS)
+    print_progress(
+        f"{len(frames)} frames ({per_set}), "
+        f"{len({frame['block'] for frame in frames})} blocks, "
+        f'{len(splits)} splits, {args.workers} workers')
+    hist_path = osp.join(out_dir, 'hist.npz')
+    if args.skip_accumulate:
+        acc = _load_matching_hist(hist_path, splits, frames, args.limit)
+        print_progress(f'using {hist_path} (--skip-accumulate)')
+
+    # From here on the folder is written to.
+    os.makedirs(out_dir, exist_ok=True)
+    for name in ('meta.json', 'checks.md'):
+        if osp.isfile(osp.join(out_dir, name)):
+            os.remove(osp.join(out_dir, name))
+    write_splits_tsv(osp.join(out_dir, 'splits.tsv'), splits)
+    if not args.skip_accumulate:
+        acc = accumulate(frames, splits, args.workers, limit=args.limit)
+        save_hist(hist_path, acc)
+    summary = summarise(acc, splits, out_dir, args.resamples, SEED,
+                        args.workers)
+    print_progress(f'metrics.tsv, bootstrap.tsv and verdict.tsv written, '
+                   f'{time.perf_counter() - start:.0f} s')
+    samples = select_samples(frame_table(acc))
+    _remove_stale_sidecars(osp.join(out_dir, 'samples'))
+    sidecars = write_sidecars(samples, frames, splits, summary['tau_index'],
+                              out_dir, args.workers)
+    print_progress(f'{len(sidecars)} sidecars written, '
+                   f'{time.perf_counter() - start:.0f} s')
+    items, sweep_rows = run_checks(
+        acc, splits, set_hists(acc), summary['tau'], samples, sidecars,
+        args.dump_root, args.limit is not None)
+    n_fail = write_checks(osp.join(out_dir, 'checks.md'), items, sweep_rows)
+    write_meta(out_dir, acc, splits, summary, samples, n_fail, args)
+    tally = {status: sum(item['status'] == status for item in items)
+             for status in CHECK_STATUSES}
+    print_progress(
+        f"checks: {tally['PASS']} PASS, {tally['FAIL']} FAIL, "
+        f"{tally['EXEMPT']} EXEMPT, {tally['NOT RUN']} NOT RUN")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
