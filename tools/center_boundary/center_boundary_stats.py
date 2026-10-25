@@ -10,12 +10,17 @@ module has no command line and does not touch the data. It holds:
   concatenated bin axis;
 * the blocks of consecutive frames that the bootstrap resamples;
 * the measures of one pair of histograms: AUROC / AP / FPR@95, the equal-mass
-  coarse bins, the KL divergences and their sum J, and the tau95 threshold.
+  coarse bins, the KL divergences and their sum J, and the tau95 threshold;
+* the block bootstrap of the center-minus-boundary differences of J and AUROC,
+  their percentile intervals, and the verdict rules that read the intervals.
 
 Conventions: a higher score means more OOD, OOD is the positive class, and a
 function that takes both histograms takes the ID one before the OOD one. A
 histogram is a 1-D array of counts over the fine bins of one score;
 ``merge_bins`` and ``merge_below`` also accept more axes and work on the last.
+A subset with no ID or no OOD point has no metric: ``measures`` gives NaN for
+it, a percentile interval over NaN is NaN, and a NaN bound never decides a
+verdict.
 """
 import functools
 import itertools
@@ -179,11 +184,16 @@ def kl_divergences(c_id: np.ndarray, c_ood: np.ndarray,
                    alpha: float = 0.5) -> Tuple[float, float, float]:
     """KL(ID||OOD), KL(OOD||ID) and J, their sum, in nats.
 
-    The inputs are counts over the same bins. Adding ``alpha`` to every count
-    keeps empty bins finite; the counts are then normalised.
+    The inputs are counts over the same bins: two 1-D arrays of one length,
+    or ``ValueError``. Adding ``alpha`` to every count keeps empty bins
+    finite; the counts are then normalised.
     """
     p = np.asarray(c_id, dtype=np.float64) + alpha
     q = np.asarray(c_ood, dtype=np.float64) + alpha
+    if p.ndim != 1 or p.shape != q.shape:
+        raise ValueError(
+            'need two 1-D count arrays of equal length, got shapes '
+            f'{p.shape} and {q.shape}')
     p /= p.sum()
     q /= q.sum()
     kl_id_ood = float(np.sum(p * np.log(p / q)))
@@ -213,9 +223,16 @@ def measures(hist_id: np.ndarray, hist_ood: np.ndarray,
     The point counts ``n_id`` and ``n_ood`` (ints), the metrics ``auroc``,
     ``ap`` and ``fpr95`` on the fine bins, and the KL divergences
     ``kl_id_ood``, ``kl_ood_id`` and ``j`` on the coarse bins given by
-    ``cuts``.
+    ``cuts``. With no ID point or no OOD point the counts are still returned
+    and the six other values are NaN: the subset has no metric, and the
+    metric and KL code is not called.
     """
-    result = dict(n_id=int(np.sum(hist_id)), n_ood=int(np.sum(hist_ood)))
+    n_id, n_ood = int(np.sum(hist_id)), int(np.sum(hist_ood))
+    if n_id == 0 or n_ood == 0:
+        nan = float('nan')
+        return dict(n_id=n_id, n_ood=n_ood, auroc=nan, ap=nan, fpr95=nan,
+                    kl_id_ood=nan, kl_ood_id=nan, j=nan)
+    result = dict(n_id=n_id, n_ood=n_ood)
     result.update(ood_metrics(hist_id, hist_ood))
     kl_id_ood, kl_ood_id, j = kl_divergences(
         merge_bins(hist_id, cuts), merge_bins(hist_ood, cuts))
@@ -243,3 +260,115 @@ def merge_below(hist: np.ndarray, edges: np.ndarray,
     head = hist[..., :j].sum(axis=-1, keepdims=True)
     return (np.concatenate([head, hist[..., j:]], axis=-1),
             np.concatenate([edges[:1], edges[j:]]))
+
+
+# -------------------------------------------------------------- bootstrap
+def bootstrap_weights(block_sequence: Sequence[str], n_resamples: int = 1000,
+                      seed: int = 0) -> np.ndarray:
+    """How often each block is drawn in each resample, as int32 [R, n_blocks].
+
+    ``block_sequence[b]`` is the sequence of block b. A resample draws, within
+    each sequence and with replacement, as many blocks as the sequence has, so
+    the weights of a sequence always add up to its block count. The draws
+    come from ``np.random.default_rng(seed)``, resample by resample and, in
+    each, one sequence after the other in order of first appearance.
+    """
+    blocks_of = {}
+    for block, sequence in enumerate(block_sequence):
+        blocks_of.setdefault(sequence, []).append(block)
+    groups = [np.array(blocks) for blocks in blocks_of.values()]
+    rng = np.random.default_rng(seed)
+    weights = np.zeros((n_resamples, len(block_sequence)), dtype=np.int32)
+    for r in range(n_resamples):
+        for blocks in groups:
+            draw = rng.integers(0, len(blocks), len(blocks))
+            weights[r, blocks] = np.bincount(draw, minlength=len(blocks))
+    return weights
+
+
+def bootstrap_deltas(block_hist: np.ndarray, weights: np.ndarray,
+                     axis: Dict[str, object],
+                     cuts: Sequence[np.ndarray]) -> np.ndarray:
+    """Center minus boundary, per resample and score: float64 [R, S, 2].
+
+    ``block_hist`` holds the counts of each block, int32
+    [n_blocks, 2 (label), 2 (region), B], with the bins of all S scores laid
+    out as ``axis`` (from ``score_axis``) says. ``weights`` is
+    [R, n_blocks], as ``bootstrap_weights`` makes it, and ``cuts[k]`` holds
+    the coarse cuts of score k. Entry [r, k] is (J_center - J_boundary,
+    AUROC_center - AUROC_boundary) of score k in resample r, AUROC in [0, 1];
+    it is NaN when the resample leaves a subset without ID or OOD points.
+
+    A row of the result depends only on that row of ``weights``, so any rows
+    of the weights give the same rows of the result, whatever the split.
+    """
+    offsets = axis['offsets']
+    n_scores = len(axis['names'])
+    flat = np.ascontiguousarray(block_hist, dtype=np.float64)
+    flat = flat.reshape(len(flat), -1)  # one float64 copy, none per resample
+    weights = np.asarray(weights, dtype=np.float64)
+    deltas = np.empty((len(weights), n_scores, 2))
+    for r, row in enumerate(weights):
+        # exact: every product and partial sum is an integer below 2**53
+        counts = np.rint(row @ flat).astype(np.int64).reshape(2, 2, -1)
+        for k in range(n_scores):
+            bins = slice(offsets[k], offsets[k + 1])
+            center = measures(
+                counts[ID, CENTER, bins], counts[OOD, CENTER, bins], cuts[k])
+            boundary = measures(
+                counts[ID, BOUNDARY, bins], counts[OOD, BOUNDARY, bins],
+                cuts[k])
+            deltas[r, k] = (center['j'] - boundary['j'],
+                            center['auroc'] - boundary['auroc'])
+    return deltas
+
+
+def percentile_ci(values: np.ndarray) -> Tuple[float, float]:
+    """The 95% percentile interval: the 2.5th and 97.5th percentile.
+
+    A NaN among ``values`` (a resample with an empty subset) makes the
+    interval (nan, nan).
+    """
+    values = np.asarray(values, dtype=np.float64)
+    if np.isnan(values).any():
+        return float('nan'), float('nan')
+    low, high = np.percentile(values, [2.5, 97.5])
+    return float(low), float(high)
+
+
+# ---------------------------------------------------------------- verdict
+def _above_zero(ci: Tuple[float, float]) -> bool:
+    return bool(ci[0] > 0 and ci[1] > 0)
+
+
+def _below_zero(ci: Tuple[float, float]) -> bool:
+    return bool(ci[0] < 0 and ci[1] < 0)
+
+
+def set_verdict(ci_dj: Tuple[float, float],
+                ci_dauroc: Tuple[float, float]) -> str:
+    """The verdict on one set, from the intervals of dJ and dAUROC.
+
+    ``'center'`` when both intervals lie above 0, ``'boundary'`` when both
+    lie below 0, otherwise ``'unclear'``. An interval lies above (below) 0
+    when both its bounds do, strictly. Each test is a positive comparison, so
+    a NaN bound fails them all and the verdict is ``'unclear'``.
+    """
+    if _above_zero(ci_dj) and _above_zero(ci_dauroc):
+        return 'center'
+    if _below_zero(ci_dj) and _below_zero(ci_dauroc):
+        return 'boundary'
+    return 'unclear'
+
+
+def score_verdict(test: str, cetran: str) -> str:
+    """The verdict on one score, from its set verdicts on Test and Cetran.
+
+    ``'supports'`` when both are ``'center'``, ``'contradicts'`` when both are
+    ``'boundary'``, otherwise ``'mixed'``. Test + Cetran does not vote.
+    """
+    if test == cetran == 'center':
+        return 'supports'
+    if test == cetran == 'boundary':
+        return 'contradicts'
+    return 'mixed'
