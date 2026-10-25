@@ -29,6 +29,17 @@ holds what is computed for one frame:
 Two small helpers go with them: ``label_lut`` reads the raw id -> train id map
 from the dataset config, and ``slug`` turns a sequence name into a folder name.
 
+The analysis covers the two-group splits whose Group scores beat the flat
+scores on every set, and the sweep logs say which they are:
+
+* ``sweep_logs`` names the two sweep logs of a set;
+* ``robust_splits`` reads the six logs and lists the splits with an
+  improvement above 0 on Cetran, Test and Test + Cetran, the best worst-case
+  improvement first;
+* ``split_masks`` turns the list into the class masks that ``frame_scores``
+  takes, and ``write_splits_tsv`` / ``read_splits_tsv`` save and load it as
+  ``splits.tsv``.
+
 The tool runs many worker processes, so each keeps its math libraries to one
 thread. The settings below come before numpy is imported.
 """
@@ -39,15 +50,19 @@ for _name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
 
 import os.path as osp  # noqa: E402
 import sys  # noqa: E402
-from typing import Mapping, Tuple  # noqa: E402
+from typing import Dict, List, Mapping, Tuple  # noqa: E402
 
+_REPO_ROOT = osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__))))
 sys.path.insert(0, osp.dirname(osp.abspath(__file__)))
 sys.path.insert(0, osp.dirname(osp.dirname(osp.abspath(__file__))))
-sys.path.insert(0, osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__)))))
+sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np  # noqa: E402
 from mmengine.config import Config  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
+import summarize_hierarchy_ablation as sha  # noqa: E402
+from sweep_bipartitions import CLASSES, canonical  # noqa: E402
+from sweep_bipartitions import partition_name, subsets_to_mask  # noqa: E402
 
 OOD_RAW_IDS = (17, 28)  # raw ids of Stop and Others, the OOD classes
 IGNORE_INDEX = 24  # the train id that the label map gives to ignored raw ids
@@ -58,6 +73,18 @@ REGION_CUT = 0.5  # boundary below this distance, center at or above it
 BAND_EDGES = (0.25, 0.5, 1.0, 2.0)
 BAND_NAMES = ('0-0.25', '0.25-0.5', '0.5-1', '1-2', '2+')
 LABEL_CFG = 'configs/_base_/datasets/dso_panoptic_lpmix.py'
+
+# The folder suffix of each set's sweep logs under the dump root:
+# bipartitions<sfx>/ and singletons<sfx>/.
+SET_LOG_SUFFIX = {'cetran': '', 'test': '_test', 'test_cetran': '_test_cetran'}
+# The baselines left out of a split's improvement, which is the mean over the
+# Group scores of the others (msp, energy, entropy). That is the ranking of
+# summarize_hierarchy_ablation.py with --family group --exclude odin, a tool
+# that always drops MaxLogit too.
+IMPROVEMENT_EXCLUDE = ('maxlogit', 'odin')
+SPLITS_COLUMNS = (('rank', 'name', 'ids_A', 'names_A')
+                  + tuple(f'improvement_{key}' for key in SET_LOG_SUFFIX)
+                  + ('worst', ))
 
 _CHUNK = 65536  # points per chunk in frame_scores
 
@@ -81,10 +108,11 @@ def label_lut(cfg_path: str = LABEL_CFG) -> np.ndarray:
     """Raw semantic id -> train id, int64 [256], from the dataset config.
 
     It reproduces ``_DSODataset.get_seg_label_mapping``: a raw id that the
-    config does not list maps to 24 (ignore). The config path is relative to
-    the working directory, which is the repo root.
+    config does not list maps to 24 (ignore). A relative ``cfg_path`` is
+    relative to the repo root, so the map does not depend on the working
+    directory; an absolute one is used as it is.
     """
-    cfg = Config.fromfile(cfg_path)
+    cfg = Config.fromfile(osp.join(_REPO_ROOT, cfg_path))
     lut = np.full(cfg.metainfo['max_label'] + 1, IGNORE_INDEX, dtype=np.int64)
     for raw_id, train_id in cfg.labels_map.items():
         lut[raw_id] = train_id
@@ -236,3 +264,165 @@ def frame_scores(logits16: np.ndarray, a_masks: np.ndarray) -> np.ndarray:
         out[0, start:stop] = p.sum(axis=1)
         out[1, start:stop] = -(top[:, 0] + np.log(total[:, 0]))
     return out
+
+
+# ------------------------------------------------------------------ splits
+def sweep_logs(dump_root: str, set_key: str) -> List[str]:
+    """The two sweep logs of a set: the single-class one, then the random one.
+
+    ``set_key`` is ``'cetran'``, ``'test'`` or ``'test_cetran'``, and the logs
+    are ``<dump_root>/singletons<sfx>/bipartitions.log`` and
+    ``<dump_root>/bipartitions<sfx>/bipartitions.log`` with ``<sfx>`` from
+    ``SET_LOG_SUFFIX``. The order matters: ``parse_logs`` lets a later log's
+    row replace an earlier one's, so the random sweep's row wins for a split
+    that both logs hold. A missing log raises ``FileNotFoundError`` naming it.
+    """
+    if set_key not in SET_LOG_SUFFIX:
+        raise ValueError(f'unknown set {set_key!r}, expected one of '
+                         f'{list(SET_LOG_SUFFIX)}')
+    suffix = SET_LOG_SUFFIX[set_key]
+    paths = [osp.join(dump_root, kind + suffix, 'bipartitions.log')
+             for kind in ('singletons', 'bipartitions')]
+    missing = [path for path in paths if not osp.isfile(path)]
+    if missing:
+        raise FileNotFoundError('sweep log not found: ' + ', '.join(missing))
+    return paths
+
+
+def _group_improvements(summary: Mapping, logs: List[str]) -> Dict[str, float]:
+    """Split name -> improvement of its Group scores, from ``summarise``.
+
+    Only splits with Group rows are listed. A split must have them for every
+    baseline that the improvement averages over, or a damaged log would shift
+    the mean without a word.
+    """
+    needed = {b for b in sha.BASELINES if b not in IMPROVEMENT_EXCLUDE}
+    improvement = {}
+    for name, entry in summary.items():
+        if 'group' not in entry:
+            continue
+        have = set(entry['group']['deltas'])
+        if have != needed:
+            raise ValueError(
+                f'split {name} has Group rows for {sorted(have)} in '
+                f'{" + ".join(logs)}, expected {sorted(needed)}')
+        improvement[name] = sha._improvement(entry['group']['mean'])
+    return improvement
+
+
+def _split_record(name: str, improvement: Dict[str, float]) -> Dict:
+    """The record of the split ``name`` (``'s0.1.3'``) with its improvements.
+
+    The name must be the one that ``tools/sweep_bipartitions.py`` gives a
+    split: ``s`` and the ids of the smaller side (``canonical``), sorted and
+    joined by ``.``, every id one of the 24 classes. Otherwise ``ValueError``.
+    ``worst`` is the smallest improvement over the sets.
+    """
+    try:
+        ids = tuple(int(x) for x in name[1:].split('.'))
+        valid = (name == partition_name(ids) and ids == canonical(ids)
+                 and all(0 <= c < len(CLASSES) for c in ids))
+    except ValueError:  # not integers, or canonical refuses the subset
+        valid = False
+    if not valid:
+        raise ValueError(
+            f"'{name}' is not the name of a split of the {len(CLASSES)} "
+            "classes: 's' and the sorted class ids of the smaller side, "
+            "joined by '.', e.g. 's0.1.3'")
+    return dict(name=name, ids=ids, names=tuple(CLASSES[c] for c in ids),
+                improvement=dict(improvement),
+                worst=min(improvement.values()))
+
+
+def robust_splits(dump_root: str) -> List[Dict]:
+    """The splits whose Group scores beat the flat scores on every set.
+
+    For each set in ``SET_LOG_SUFFIX``, the two sweep logs are read with
+    ``parse_logs`` and a split's improvement is ``_improvement`` of its
+    Group-family mean from ``summarise(rows, exclude=IMPROVEMENT_EXCLUDE)``.
+    A split is kept when it is in the logs of all three sets with an
+    improvement above 0 on each. The list is ordered by the worst of the three
+    improvements, highest first, and by name for equal values.
+
+    Each item has ``name`` (``'s0.1.3'``), ``ids`` (tuple of the class ids of
+    side A), ``names`` (tuple of their class names), ``improvement`` (a dict
+    over the sets) and ``worst``.
+
+    Three things raise an error rather than being skipped: a missing log, a
+    split with some of its Group rows missing from a log, and a kept split
+    whose name is not a canonical split name (``ValueError``).
+    """
+    per_set = {}
+    for set_key in SET_LOG_SUFFIX:
+        logs = sweep_logs(dump_root, set_key)
+        _, summary = sha.summarise(sha.parse_logs(logs),
+                                   exclude=set(IMPROVEMENT_EXCLUDE))
+        per_set[set_key] = _group_improvements(summary, logs)
+    kept = [name for name in per_set['cetran']
+            if all(per_set[key].get(name, 0.0) > 0 for key in per_set)]
+    splits = [_split_record(name, {key: per_set[key][name] for key in per_set})
+              for name in kept]
+    splits.sort(key=lambda split: (-split['worst'], split['name']))
+    return splits
+
+
+def split_masks(splits: List[Dict]) -> np.ndarray:
+    """Side A of every split as a bool [S, 24] mask, for ``frame_scores``."""
+    return subsets_to_mask([split['ids'] for split in splits])
+
+
+def write_splits_tsv(path: str, splits: List[Dict]) -> None:
+    """Write the splits as ``splits.tsv``, tab-separated, one row per split.
+
+    The columns are ``SPLITS_COLUMNS``: the rank (from 1), the name, the ids
+    joined by ``.``, the class names joined by ``, ``, the improvement on each
+    set and the worst of them. Floats use ``%.4f``.
+    """
+    with open(path, 'w') as fh:
+        fh.write('\t'.join(SPLITS_COLUMNS) + '\n')
+        for rank, split in enumerate(splits, start=1):
+            cells = [str(rank), split['name'],
+                     '.'.join(str(c) for c in split['ids']),
+                     ', '.join(split['names'])]
+            cells += [f"{split['improvement'][key]:.4f}"
+                      for key in SET_LOG_SUFFIX]
+            cells.append(f"{split['worst']:.4f}")
+            fh.write('\t'.join(cells) + '\n')
+
+
+def read_splits_tsv(path: str) -> List[Dict]:
+    """Read a ``splits.tsv`` back into the items that ``robust_splits`` gives.
+
+    The numbers are those of the file, so the improvements have 4 decimals.
+    The row order is the score order of the later steps, so the ranks must run
+    1, 2, 3, ... down the file. A file with another header, a row of another
+    width, a row out of rank order, or a row whose name, ids and class names
+    disagree raises ``ValueError``.
+    """
+    with open(path) as fh:
+        lines = [line for line in fh.read().splitlines() if line.strip()]
+    header = '\t'.join(SPLITS_COLUMNS)
+    if not lines or lines[0] != header:
+        raise ValueError(f'{path} is not a splits.tsv: its first line should '
+                         f'be the header {header!r}')
+    splits = []
+    for line in lines[1:]:
+        cells = line.split('\t')
+        if len(cells) != len(SPLITS_COLUMNS):
+            raise ValueError(f'{path}: a row has {len(cells)} columns, '
+                             f'expected {len(SPLITS_COLUMNS)}: {line!r}')
+        rank, name, ids, names = cells[:4]
+        if rank != str(len(splits) + 1):
+            raise ValueError(f'{path}: row {len(splits) + 1} has rank '
+                             f'{rank}, the rows must run in rank order')
+        improvement = dict(zip(SET_LOG_SUFFIX,
+                               (float(x) for x in cells[4:-1])))
+        split = _split_record(name, improvement)
+        expected = ('.'.join(str(c) for c in split['ids']),
+                    ', '.join(split['names']))
+        if (ids, names) != expected:
+            raise ValueError(f"{path}: the ids '{ids}' and the classes "
+                             f"'{names}' do not belong to the name '{name}'")
+        split['worst'] = float(cells[-1])
+        splits.append(split)
+    return splits
