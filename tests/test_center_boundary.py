@@ -124,11 +124,12 @@ def test_frame_scores_brute_force():
     masks[0, 5] = True; masks[1, [0, 1, 2]] = True; masks[2, 12:] = True
     s = CB.frame_scores(z, masks)
     chunk = CB._CHUNK
-    # chunks of 7, 7, 7, 7 and 2 points, as real frames have several. Never a chunk of one point: numpy
-    # multiplies a single row with gemv, which can round differently from the matrix product.
+    # chunks of 7, 7, 7, 7 and 2 points, as real frames have several. A 7-row and a 30-row matrix product may
+    # round differently, depending on the BLAS build, so the two results agree to rounding, not bit for bit:
+    # two orders of summing 24 non-negative terms differ by less than 6e-15 relative, far under the tolerance.
     CB._CHUNK = 7
     try:
-        assert np.array_equal(CB.frame_scores(z, masks), s)
+        np.testing.assert_allclose(CB.frame_scores(z, masks), s, rtol=1e-13, atol=0)
     finally:
         CB._CHUNK = chunk
     assert s.shape == (5, 30) and s.dtype == np.float64
