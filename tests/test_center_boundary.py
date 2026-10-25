@@ -1,18 +1,23 @@
 """Tests for tools/center_boundary/center_boundary.py, the per-frame primitives of
 the center/boundary analysis: the alignment check of a logit dump with its PLY,
 the evaluation labels, the edge distance, the region and band of a point, and
-the 35 float64 scores; and the list of the robust splits read from the sweep logs.
+the 35 float64 scores; the list of the robust splits read from the sweep logs;
+and the pass over both dumps that adds every frame to the per-block histograms
+(list_frames, accumulate, save_hist and load_hist).
 
 Run from the repo root:
     /home/khoadv/miniconda3/envs/p3former/bin/python tests/test_center_boundary.py
 or with pytest:
     /home/khoadv/miniconda3/envs/p3former/bin/python -m pytest -q tests/test_center_boundary.py
 """
+import contextlib
 import glob
 import math
 import os
+import shutil
 import sys
 import tempfile
+import zipfile
 
 import numpy as np
 import pytest
@@ -24,7 +29,9 @@ for _p in (_REPO_ROOT, os.path.join(_REPO_ROOT, 'tools'), os.path.join(_REPO_ROO
     sys.path.insert(0, _p)
 import center_boundary as CB  # noqa: E402
 import center_boundary_fixtures as fx  # noqa: E402
+import center_boundary_stats as S  # noqa: E402
 import summarize_hierarchy_ablation as sha  # noqa: E402
+from datasets.transforms.dso_loading import read_dso_ply  # noqa: E402
 from p3former.utils.ood_scores import compute_ood_scores  # noqa: E402
 
 
@@ -249,6 +256,246 @@ def test_robust_splits_from_sweep_logs():
     print('test_robust_splits_from_sweep_logs passed')
 
 
+def _same_acc(a, b):
+    """Two accumulate() results agree in every field but the timings, in value and dtype."""
+    assert a.keys() == b.keys()
+    for key in a:
+        if key != 'frame_seconds':
+            assert np.array_equal(a[key], b[key]), key
+            assert np.asarray(a[key]).dtype == np.asarray(b[key]).dtype, key
+
+
+class _Recorder:
+    """A stdout that keeps what is written and counts the flushes."""
+
+    def __init__(self):
+        self.text, self.flushed = '', 0
+
+    def write(self, text):
+        self.text += text
+        return len(text)
+
+    def flush(self):
+        self.flushed += 1
+
+
+def test_list_frames_and_blocks():
+    ds = fx.accumulated_dataset()
+    frames = CB.list_frames(ds['dump_root'], ds['data_root'])
+    assert len(frames) == 196 and {f['set'] for f in frames[:110]} == {'test'}
+    assert np.bincount([f['block'] for f in frames]).tolist() == [50, 30, 30, 60, 26]
+    assert frames[0]['sample_id'] == '(2024-01-01) Seq A/00000000'
+    limited = CB.list_frames(ds['dump_root'], ds['data_root'], limit=20)
+    assert [f['set'] for f in limited] == ['test'] * 10 + ['cetran'] * 10
+
+    # --- beyond the brief: the keys, the order, the paths and the block numbers ---
+    assert CB.SETS == ('test', 'cetran')
+    assert CB.SET_SOURCES == {'test': ('logits_test', 'dso_infos_test.pkl'), 'cetran': ('logits', 'dso_infos_cetran.pkl')}
+    keys = {'set', 'index', 'npz', 'ply', 'sample_id', 'sequence', 'frame_id', 'block'}
+    assert all(set(f) == keys for f in frames)
+    assert [f['index'] for f in frames] == list(range(110)) + list(range(86))      # within the set, in pkl order
+    assert [f['block'] for f in frames] == [0] * 50 + [1] * 30 + [2] * 30 + [3] * 60 + [4] * 26   # Test's blocks first
+    assert [f['sequence'] for f in frames[78:82]] == ['(2024-01-01) Seq A'] * 2 + ['(2024-01-01) Seq B'] * 2
+    first, last = frames[110], frames[-1]
+    assert (first['set'], first['index'], first['sequence'], first['frame_id']) == ('cetran', 0, '(2026-01-01) Seq C', '00000000')
+    assert first['npz'] == os.path.join(ds['dump_root'], 'logits', 'r0_000000.npz')
+    assert frames[0]['npz'] == os.path.join(ds['dump_root'], 'logits_test', 'r0_000000.npz')
+    assert first['ply'] == os.path.join(ds['data_root'], 'annotations', '(2026-01-01) Seq C', '00000000.ply')
+    assert (last['set'], last['index'], last['sample_id']) == ('cetran', 85, '(2026-01-01) Seq D/00000025')
+    assert last['npz'] == os.path.join(ds['dump_root'], 'logits', 'r0_000085.npz')
+    assert last['ply'] == os.path.join(ds['data_root'], 'annotations', '(2026-01-01) Seq D', '00000025.ply')
+    assert all(os.path.isfile(f['ply']) and os.path.isfile(f['npz']) for f in frames)
+    # a limit keeps the first limit // 2 frames of each set, and numbers the blocks of the frames it keeps
+    assert [f['npz'] for f in limited] == [f['npz'] for f in frames[:10] + frames[110:120]]
+    assert [f['block'] for f in limited] == [0] * 10 + [1] * 10
+    assert len(CB.list_frames(ds['dump_root'], ds['data_root'], limit=21)) == 20
+    for bad in (0, 1, 1000):          # no frame at all, or more frames than a set has
+        with pytest.raises(ValueError, match='limit'):
+            CB.list_frames(ds['dump_root'], ds['data_root'], limit=bad)
+    print('test_list_frames_and_blocks passed')
+
+
+def test_block_sums_equal_direct_histograms():
+    ds = fx.accumulated_dataset()
+    acc, splits = ds['acc'], ds['splits']
+    axis = S.score_axis([s['name'] for s in splits])
+    masks, direct = CB.split_masks(splits), np.zeros((2, 2, 5, axis['offsets'][-1]), np.int64)
+    for f in ds['frames']:
+        with np.load(f['npz']) as z:
+            logits, mapped, ood = z['logits'], z['mapped'], z['ood']
+        ply = read_dso_ply(f['ply'])
+        labels = CB.eval_labels(mapped, ood)
+        _, band = CB.regions_and_bands(CB.edge_distance(np.stack([ply['x'], ply['y'], ply['z']], 1), labels))
+        scores, valid = CB.frame_scores(logits, masks), labels != CB.IGNORED_LABEL
+        for k, kind in enumerate(axis['kinds']):
+            b = S.bin_index(scores[k, valid], S.fine_edges(kind)) + axis['offsets'][k]
+            np.add.at(direct[CB.SETS.index(f['set'])], (ood[valid].astype(int), band[valid], b), 1)
+    assert np.array_equal(acc['band_hist'], direct)
+    for s in (0, 1):
+        summed = acc['block_hist'][acc['block_set'] == s].sum(0, dtype=np.int64)
+        assert np.array_equal(summed[:, S.BOUNDARY], direct[s][:, :2].sum(1))
+        assert np.array_equal(summed[:, S.CENTER], direct[s][:, 2:].sum(1))
+    assert acc['frame_n_ood'].sum() == direct[:, S.OOD].sum() // len(axis['kinds'])
+
+    # --- beyond the brief: the layout, the blocks, the frames, the pool against in-process, the Energy range ---
+    n_bins, offsets = int(axis['offsets'][-1]), axis['offsets']
+    assert acc['limit'] == -1 and list(acc['score_names']) == axis['names'] == ['flat-msp', 'flat-energy', 's16', 's0.1.2.3.4', 's9.10']
+    assert acc['block_hist'].dtype == np.int32 and acc['block_hist'].shape == (5, 2, 2, n_bins)
+    assert acc['band_hist'].dtype == np.int64 and acc['band_hist'].shape == (2, 2, 5, n_bins)
+    assert acc['energy_out'].dtype == np.int64 and acc['energy_out'].tolist() == [0, 0]
+    assert acc['block_set'].dtype == np.int8 and acc['block_set'].tolist() == [0, 0, 0, 1, 1]
+    assert list(acc['block_sequence']) == ['(2024-01-01) Seq A'] * 2 + ['(2024-01-01) Seq B', '(2026-01-01) Seq C', '(2026-01-01) Seq D']
+    assert acc['block_first'].tolist() == [0, 50, 80, 0, 60] and acc['block_last'].tolist() == [49, 79, 109, 59, 85]
+    assert acc['frame_set'].dtype == np.int8 and acc['frame_set'].tolist() == [0] * 110 + [1] * 86
+    assert acc['frame_index'].tolist() == [f['index'] for f in ds['frames']]
+    assert acc['frame_block'].tolist() == [f['block'] for f in ds['frames']]
+    assert list(acc['frame_sample_id']) == [f['sample_id'] for f in ds['frames']]
+    assert acc['frame_seconds'].dtype == np.float64 and (acc['frame_seconds'] > 0).all()
+    n_valid = int(acc['frame_n_id'].sum() + acc['frame_n_ood'].sum())
+    for k in range(len(axis['kinds'])):              # every valid point is counted once in each score
+        assert acc['band_hist'][:, :, :, offsets[k]:offsets[k + 1]].sum() == n_valid
+        assert acc['block_hist'][:, :, :, offsets[k]:offsets[k + 1]].sum() == n_valid
+    # the frame counts, recomputed on their own, and their agreement with the histograms
+    counts = []
+    for f in ds['frames']:
+        with np.load(f['npz']) as z:
+            ood, valid, mapped = z['ood'], z['valid'], z['mapped']
+        ply = read_dso_ply(f['ply'])
+        d = CB.edge_distance(np.stack([ply['x'], ply['y'], ply['z']], 1), CB.eval_labels(mapped, ood))
+        boundary = d < 0.5
+        counts.append([len(valid), (valid & ~ood).sum(), ood.sum(), (~valid).sum(),
+                       (boundary & valid & ~ood).sum(), (boundary & ood).sum()])
+    keys = ['frame_n_points', 'frame_n_id', 'frame_n_ood', 'frame_n_ignored', 'frame_n_boundary_id', 'frame_n_boundary_ood']
+    assert np.array_equal(np.array([acc[k] for k in keys]).T, np.array(counts))
+    assert all(acc[k].dtype == np.int64 for k in keys)
+    msp = slice(offsets[0], offsets[1])
+    assert acc['block_hist'][:, S.ID, S.BOUNDARY, msp].sum() == acc['frame_n_boundary_id'].sum() > 0
+    assert acc['block_hist'][:, S.OOD, S.BOUNDARY, msp].sum() == acc['frame_n_boundary_ood'].sum() > 0
+    assert (acc['frame_n_points'] == 3000).all() and (acc['frame_n_ignored'] == 100).all()      # the fixture's frames
+    for f in ds['frames'][::37]:                          # 20 building points per frame lie outside +-45 m, in x or y
+        ply = read_dso_ply(f['ply'])
+        far = np.maximum(np.abs(ply['x']), np.abs(ply['y'])) > 45
+        assert far.sum() == 20 and (ply['semantic'][far] == 11).all()
+    assert acc['frame_n_ood'].tolist() == [(i * 97) % 1600 for i in list(range(110)) + list(range(86))]
+    # the pool and the in-process run give the same counts
+    limited = CB.list_frames(ds['dump_root'], ds['data_root'], limit=20)
+    recorder = _Recorder()
+    with contextlib.redirect_stdout(recorder):                     # the default progress prints one line per block
+        pooled = CB.accumulate(limited, splits, workers=2, limit=20)
+    assert len(recorder.text.splitlines()) == 2 and all(line.startswith('block ') for line in recorder.text.splitlines())
+    recorder = _Recorder()
+    with contextlib.redirect_stdout(recorder):                     # and flushes, so that a log file follows the run
+        CB.print_progress('block 1/1')                             # (not counted through the pool: forking flushes stdout too)
+    assert recorder.text == 'block 1/1\n' and recorder.flushed == 1
+    _same_acc(pooled, CB.accumulate(limited, splits, workers=1, limit=20, progress=None))
+    assert pooled['limit'] == 20 and pooled['block_hist'].shape[0] == 2 and len(pooled['frame_set']) == 20
+    # a count that block_hist (int32) cannot hold is an error, not a silent wrap-around
+    int32_limit = CB._INT32_LIMIT
+    CB._INT32_LIMIT = 50
+    try:
+        with pytest.raises(OverflowError, match='int32'):
+            CB.accumulate(limited, splits, workers=1, limit=20, progress=None)
+    finally:
+        CB._INT32_LIMIT = int32_limit
+    # the progress lines come from the parent, one per block, the largest block first
+    mixed = [dict(f, block=0) for f in ds['frames'][:6]] + [dict(f, block=1) for f in ds['frames'][110:120]]
+    lines = []
+    CB.accumulate(mixed, splits, workers=1, progress=lines.append)
+    assert len(lines) == 2
+    assert lines[0].startswith('block 1/2 (cetran, (2026-01-01) Seq C, 10 frames) done: 10/16 frames, ')
+    assert lines[1].startswith('block 2/2 (test, (2024-01-01) Seq A, 6 frames) done: 16/16 frames, ')
+    assert all(line.endswith(' s') and line.split(', ')[-1][:-2].isdigit() for line in lines)
+    # Energy values outside the fine bins are counted before bin_index clips them; ignored points are left out
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copytree(ds['dump_root'], os.path.join(tmp, 'dump'))
+        npz = sorted(glob.glob(os.path.join(tmp, 'dump', 'logits', '*.npz')))[3]        # Cetran frame 3
+        with np.load(npz) as z:
+            data = {k: z[k] for k in z.files}
+        ok, bad = np.flatnonzero(data['valid']), np.flatnonzero(~data['valid'])
+        data['logits'][ok[0]] = -100.0                                   # Energy +96.8, above 50
+        data['logits'][ok[1]] = 0.0
+        data['logits'][ok[1], 5] = 250.0                                 # Energy -250, below -200
+        data['logits'][bad[0]] = 250.0                                   # ignored: not counted
+        np.savez(npz, **data)
+        edited = CB.accumulate(CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'], limit=20),
+                               splits, workers=1, limit=20, progress=None)
+        assert edited['energy_out'].tolist() == [0, 2]
+        energy = edited['band_hist'][1, :, :, offsets[1]:offsets[2]]
+        assert energy.sum() == edited['frame_n_id'][10:].sum() + edited['frame_n_ood'][10:].sum()   # all clipped in
+        assert energy[:, :, 0].sum() >= 1 and energy[:, :, -1].sum() >= 1                           # the end bins
+    print('test_block_sums_equal_direct_histograms passed')
+
+
+def test_alignment_failure_is_fatal():
+    ds = fx.accumulated_dataset()
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copytree(ds['dump_root'], os.path.join(tmp, 'dump'))
+        npz = sorted(glob.glob(os.path.join(tmp, 'dump', 'logits', '*.npz')))[3]
+        with np.load(npz) as z:
+            data = {k: z[k] for k in z.files}
+        data['mapped'][0] = (data['mapped'][0] + 1) % 24
+        np.savez(npz, **data)
+        frames = CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'])
+        with pytest.raises(CB.AlignmentError, match='Seq C/00000003'):
+            CB.accumulate(frames, ds['splits'], workers=2)
+
+        # --- beyond the brief: in-process too, and a dump that lost a frame ---
+        with pytest.raises(CB.AlignmentError, match='Seq C/00000003'):
+            CB.accumulate(frames, ds['splits'], workers=1, progress=None)
+        os.remove(sorted(glob.glob(os.path.join(tmp, 'dump', 'logits_test', '*.npz')))[-1])
+        with pytest.raises(ValueError, match='logits_test'):
+            CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'])
+        assert len(CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'], limit=20)) == 20   # a limit reads only the first
+        with pytest.raises(FileNotFoundError):
+            CB.list_frames(os.path.join(tmp, 'nowhere'), ds['data_root'])
+    # input that cannot be accumulated is refused before any frame is read
+    frames, splits = ds['frames'], ds['splits']
+    refused = (('workers', dict(frames=frames, workers=0)),
+               ('no frames', dict(frames=[], workers=1)),
+               ('limit', dict(frames=frames, workers=1, limit=20)),             # all 196 frames cannot come from a limit of 20
+               ('numbered 0 to', dict(frames=[dict(f, block=2) for f in frames[:3]], workers=1)),
+               ('one sequence of one set', dict(frames=[dict(f, block=0) for f in frames[:1] + frames[110:111]], workers=1)),
+               ('one sequence of one set', dict(frames=[dict(f, block=0) for f in frames[79:81]], workers=1)))   # Seq A and Seq B
+    for message, kwargs in refused:
+        with pytest.raises(ValueError, match=message):
+            CB.accumulate(splits=splits, progress=None, **kwargs)
+    print('test_alignment_failure_is_fatal passed')
+
+
+def test_hist_roundtrip():
+    acc = fx.accumulated_dataset()['acc']
+    with tempfile.TemporaryDirectory() as tmp:
+        CB.save_hist(os.path.join(tmp, 'hist.npz'), acc)
+        back = CB.load_hist(os.path.join(tmp, 'hist.npz'))
+        assert list(back['score_names']) == list(acc['score_names'])
+        assert np.array_equal(back['block_hist'], acc['block_hist'])
+        assert np.array_equal(back['band_hist'], acc['band_hist'])
+
+        # --- beyond the brief: every key and dtype, plain lists, no compression, no temporary file ---
+        path = os.path.join(tmp, 'hist.npz')
+        assert sorted(back) == sorted(acc)
+        for key, value in acc.items():
+            assert np.array_equal(back[key], value) and np.asarray(back[key]).dtype == np.asarray(value).dtype, key
+        assert type(back['limit']) is int and back['limit'] == -1
+        assert acc['score_names'].dtype.kind == 'U' and back['block_sequence'].dtype.kind == 'U'
+        with zipfile.ZipFile(path) as z:                                   # np.savez, not np.savez_compressed
+            assert {info.compress_type for info in z.infolist()} == {zipfile.ZIP_STORED}
+        assert os.listdir(tmp) == ['hist.npz']
+        listy = dict(acc, score_names=[str(x) for x in acc['score_names']],
+                     frame_sample_id=[str(x) for x in acc['frame_sample_id']], limit=20)
+        CB.save_hist(os.path.join(tmp, 'listy.npz'), listy)
+        again = CB.load_hist(os.path.join(tmp, 'listy.npz'))
+        assert again['limit'] == 20 and list(again['score_names']) == list(acc['score_names'])
+        assert list(again['frame_sample_id']) == list(acc['frame_sample_id'])
+        np.savez(os.path.join(tmp, 'short.npz'), block_hist=acc['block_hist'])         # a file with keys missing
+        with pytest.raises(ValueError, match='band_hist'):
+            CB.load_hist(os.path.join(tmp, 'short.npz'))
+        with pytest.raises(ValueError, match='mixed'):                                  # not a number or string array
+            CB.save_hist(os.path.join(tmp, 'object.npz'), dict(acc, mixed=np.array([None, 1], dtype=object)))
+        assert tuple(acc) == CB.HIST_KEYS and sorted(os.listdir(tmp)) == ['hist.npz', 'listy.npz', 'short.npz']
+    print('test_hist_roundtrip passed')
+
+
 if __name__ == '__main__':
     test_excluded_analyses_not_used()
     test_slug_and_label_lut()
@@ -258,4 +505,8 @@ if __name__ == '__main__':
     test_regions_and_bands()
     test_frame_scores_brute_force()
     test_robust_splits_from_sweep_logs()
+    test_list_frames_and_blocks()
+    test_block_sums_equal_direct_histograms()
+    test_alignment_failure_is_fatal()
+    test_hist_roundtrip()
     print('ALL TESTS PASSED')

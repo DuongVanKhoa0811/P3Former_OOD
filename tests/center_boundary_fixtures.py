@@ -10,12 +10,20 @@ real data.
   PLY records, in the layout of ``_OODLogitsDumpMetric``.
 * ``write_sweep_log`` and ``write_sweep_logs``: sweep logs in the layout that
   ``tools/sweep_bipartitions.py`` writes, one file or all six of a dump root.
+* ``make_dataset``: a whole synthetic dataset, PLYs, info pkls, dumps and sweep
+  logs, in the layout of the real one.
+* ``accumulated_dataset``: that dataset after the analysis pass, built once per
+  process.
 
 The ground truth is derived here on its own, from the raw ids 17 and 28 and the
-ignore index 24, and the sweep folders are named here on their own too, so a
-test does not check the tool against the tool's own constants.
+ignore index 24, and the sweep folders, the dump folders and the pkl names are
+spelled out here on their own too, so a test does not check the tool against
+the tool's own constants.
 """
+import atexit
 import os
+import pickle
+import tempfile
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -179,3 +187,182 @@ def write_sweep_logs(dump_root: str,
             os.makedirs(out_dir, exist_ok=True)
             write_sweep_log(os.path.join(out_dir, 'bipartitions.log'), rows,
                             n_id, n_ood)
+
+
+# ----------------------------------------------------------------- dataset
+# Two sets of frames: Test has 110 frames in two sequences, Cetran has 86.
+_SEQUENCES = {'test': (('(2024-01-01) Seq A', 80), ('(2024-01-01) Seq B', 30)),
+              'cetran': (('(2026-01-01) Seq C', 60),
+                         ('(2026-01-01) Seq D', 26))}
+_DUMP_FOLDER = {'test': 'logits_test', 'cetran': 'logits'}  # under dump_root
+_INFO_PKL = {'test': 'dso_infos_test.pkl',
+             'cetran': 'dso_infos_cetran.pkl'}  # under data_root
+_FRAME_POINTS = 3000
+# The raw ids of the frames that train (car, paved road, building, vegetation)
+# and their train ids. The other raw ids of the frames, noise (0), Stop (17)
+# and Others (28), map to the ignore index like every raw id not listed.
+_RAW_TO_TRAIN = {3: 0, 8: 9, 11: 12, 24: 22}
+# The improvement of the splits that the sweep logs list on every set. The
+# split s22 gets -1 on Test and +1 on the others, so it is not robust.
+_ROBUST_IMPROVEMENT = {'s16': 6.0, 's0.1.2.3.4': 4.0, 's9.10': 2.0}
+
+
+def _frame_records(rng: np.random.RandomState, i: int) -> np.ndarray:
+    """The 3,000 points of frame ``i`` of its set, as PLY records.
+
+    The points are, in a random order:
+
+    * a car (raw 3), 300 points in a 4 x 2 x 1.5 m box near (6, 3);
+    * vegetation (raw 24), 200 points near (-10, 8);
+    * noise (raw 0), 100 points within 15 m of the sensor;
+    * a building (raw 11), 20 points beyond 45 m: 46 to 60 m from the sensor
+      in x or y, so outside a window of +-45 m as well as a circle of 45 m;
+    * an OOD blob (raw 17 on even ``i``, 28 on odd) of 2 m at (12, -4) with
+      ``(i * 97) % 1600`` points, so the first frame of a set has none;
+    * paved road (raw 8) at z = 0 over +-40 m, for the rest.
+
+    ``i`` is the index of the frame within its set, the number in the name of
+    its dump file. Colours are random, so a test can tell that they were
+    replaced.
+    """
+    n_ood = (i * 97) % 1600
+    n_road = _FRAME_POINTS - (300 + 200 + 100 + 20 + n_ood)
+    angle, reach = rng.uniform(0, 2 * np.pi, 20), rng.uniform(46, 60, 20)
+    reach = reach / np.maximum(np.abs(np.cos(angle)), np.abs(np.sin(angle)))
+    road = np.concatenate([rng.uniform(-40, 40, (n_road, 2)),
+                           np.zeros((n_road, 1))], axis=1)
+    groups = [
+        (3, rng.uniform((4, 2, 0), (8, 4, 1.5), (300, 3))),
+        (24, rng.uniform((-12, 6, 0), (-8, 10, 3), (200, 3))),
+        (0, rng.uniform((-15, -15, 0), (15, 15, 2), (100, 3))),
+        (11, np.stack([reach * np.cos(angle), reach * np.sin(angle),
+                       rng.uniform(0, 5, 20)], axis=1)),
+        (17 if i % 2 == 0 else 28,
+         rng.uniform((11, -5, 0), (13, -3, 2), (n_ood, 3))),
+        (8, road)]
+    raw = np.concatenate([np.full(len(xyz), r, np.uint8) for r, xyz in groups])
+    xyz = np.concatenate([xyz for _, xyz in groups])
+    order = rng.permutation(len(raw))
+    records = np.zeros(len(raw), PLY_DTYPE)
+    records['x'], records['y'], records['z'] = xyz[order].T
+    records['intensity'] = rng.randint(0, 256, len(raw))
+    records['device_id'] = rng.randint(0, 2, len(raw))
+    records['semantic'] = raw[order]
+    records['instance'] = np.where(records['semantic'] == 3, 1, 0)
+    records['isVisible'] = 1
+    records['red'], records['green'], records['blue'] = rng.randint(
+        0, 256, (3, len(raw)))
+    return records
+
+
+def _frame_logits(rng: np.random.RandomState, records: np.ndarray,
+                  lut: np.ndarray) -> np.ndarray:
+    """Float64 logits [N, 24] for the points of ``records``.
+
+    They are 2 N(0, 1), plus 6 to 10 on the true class of an ID point, plus 20
+    more on every 10th ID point, and plus 1.5 on a random class for an OOD
+    point. An ignored point keeps the noise.
+    """
+    logits = 2.0 * rng.randn(len(records), _NUM_CLASSES)
+    mapped = lut[records['semantic']]
+    rows = np.flatnonzero(mapped != _IGNORE_INDEX)
+    logits[rows, mapped[rows]] += rng.uniform(6, 10, len(rows))
+    logits[rows[::10], mapped[rows[::10]]] += 20.0
+    ood = np.flatnonzero(np.isin(records['semantic'], _OOD_RAW_IDS))
+    logits[ood, rng.randint(0, _NUM_CLASSES, len(ood))] += 1.5
+    return logits
+
+
+def make_dataset(root: str, seed: int = 0) -> Dict[str, str]:
+    """Write a synthetic dataset under ``root`` and return its paths.
+
+    ``root`` must not hold a dataset yet. The result has ``root``,
+    ``dump_root`` (``<root>/dump``) and ``data_root`` (``<root>/data/dso``),
+    all absolute. It writes:
+
+    * a PLY per frame at
+      ``<data_root>/annotations/<sequence>/<frame:08d>.ply``
+      (``_frame_records``), with the frames of a sequence numbered from 0;
+    * ``dso_infos_test.pkl`` and ``dso_infos_cetran.pkl`` in ``data_root``,
+      laid out like the real ones: ``metainfo`` and a ``data_list`` of
+      ``lidar_points`` (a ``lidar_path`` relative to ``data_root``),
+      ``pts_panoptic_mask_path`` and ``sample_id``;
+    * a dump per frame, ``<dump_root>/logits_test/r0_<i:06d>.npz`` and
+      ``<dump_root>/logits/r0_<i:06d>.npz`` with ``i`` the index within the
+      set, written with ``aligned_dump`` (its ``lidar_path`` is the absolute
+      PLY path);
+    * the six sweep logs of ``write_sweep_logs`` under ``dump_root``, with the
+      splits ``s16`` (improvement 6), ``s0.1.2.3.4`` (4) and ``s9.10`` (2) on
+      every set, and ``s22`` (-1 on Test, +1 on the others), and with the true
+      ID and OOD counts of each set. So the robust splits are the first three.
+
+    The sequences are ``(2024-01-01) Seq A`` (80 frames) and ``Seq B`` (30)
+    for Test, and ``(2026-01-01) Seq C`` (60) and ``Seq D`` (26) for Cetran.
+    """
+    root = os.path.abspath(root)
+    data_root, dump_root = (os.path.join(root, 'data', 'dso'),
+                            os.path.join(root, 'dump'))
+    lut = np.full(256, _IGNORE_INDEX, dtype=np.int64)
+    for raw_id, train_id in _RAW_TO_TRAIN.items():
+        lut[raw_id] = train_id
+    rng = np.random.RandomState(seed)
+    counts = {}
+    for set_key, sequences in _SEQUENCES.items():
+        dump_dir = os.path.join(dump_root, _DUMP_FOLDER[set_key])
+        os.makedirs(dump_dir)
+        entries, n_id, n_ood = [], 0, 0
+        for sequence, n_frames in sequences:
+            os.makedirs(os.path.join(data_root, 'annotations', sequence))
+            for frame in range(n_frames):
+                i = len(entries)
+                relative = f'annotations/{sequence}/{frame:08d}.ply'
+                ply_path = os.path.join(data_root, relative)
+                records = _frame_records(rng, i)
+                write_ply(ply_path, records)
+                dump = aligned_dump(records, lut, ply_path,
+                                    logits=_frame_logits(rng, records, lut))
+                np.savez(os.path.join(dump_dir, f'r0_{i:06d}.npz'), **dump)
+                entries.append(dict(
+                    lidar_points=dict(lidar_path=relative, num_pts_feats=4),
+                    pts_panoptic_mask_path=relative,
+                    sample_id=f'{sequence}/{frame:08d}'))
+                n_ood += int(dump['ood'].sum())
+                n_id += int((dump['valid'] & ~dump['ood']).sum())
+        with open(os.path.join(data_root, _INFO_PKL[set_key]), 'wb') as fh:
+            pickle.dump(dict(metainfo=dict(DATASET='DSO'), data_list=entries),
+                        fh)
+        counts[set_key] = (n_id, n_ood)
+    counts['test_cetran'] = (counts['test'][0] + counts['cetran'][0],
+                             counts['test'][1] + counts['cetran'][1])
+    improvement = {key: dict(_ROBUST_IMPROVEMENT,
+                             s22=-1.0 if key == 'test' else 1.0)
+                   for key in _SET_SUFFIX}
+    write_sweep_logs(dump_root, improvement, counts=counts)
+    return dict(root=root, dump_root=dump_root, data_root=data_root)
+
+
+_ACCUMULATED = {}
+
+
+def accumulated_dataset() -> Dict[str, object]:
+    """A dataset after the analysis pass, built once per process.
+
+    The result has the paths of ``make_dataset`` and ``frames`` (from
+    ``list_frames``), ``splits`` (from ``robust_splits``) and ``acc`` (from
+    ``accumulate`` with two workers). The dataset lives in a temporary
+    directory that is removed when the process exits. Tests must not change
+    anything in it, and copy what they want to damage.
+
+    It imports ``center_boundary`` when it is called, so a test file has to
+    have ``tools/center_boundary`` on ``sys.path``.
+    """
+    if not _ACCUMULATED:
+        import center_boundary as CB
+        tmp = tempfile.TemporaryDirectory(prefix='center_boundary_fixture_')
+        atexit.register(tmp.cleanup)
+        paths = make_dataset(tmp.name)
+        frames = CB.list_frames(paths['dump_root'], paths['data_root'])
+        splits = CB.robust_splits(paths['dump_root'])
+        acc = CB.accumulate(frames, splits, workers=2, progress=None)
+        _ACCUMULATED.update(paths, frames=frames, splits=splits, acc=acc)
+    return dict(_ACCUMULATED)

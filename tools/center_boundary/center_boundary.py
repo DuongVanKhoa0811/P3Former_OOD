@@ -40,6 +40,23 @@ scores on every set, and the sweep logs say which they are:
   takes, and ``write_splits_tsv`` / ``read_splits_tsv`` save and load it as
   ``splits.tsv``.
 
+The pass over the two dumps adds every frame to fixed fine histograms (the
+bins of ``center_boundary_stats``), and the histograms are all that the later
+steps read:
+
+* ``list_frames`` pairs each logit dump with its PLY and its info-pkl entry
+  and numbers the blocks of 50 frames that the bootstrap resamples;
+* ``analyse_frame`` is the work for one frame, from its files to its scores,
+  in one place. It is a plain function, so the pool workers and any other
+  caller use the same code;
+* ``frame_histogram`` counts the valid points of such a frame in the fine
+  bins, by label and distance band, and counts the Energy values that fall
+  outside their bins;
+* ``accumulate`` runs both for every block in a pool of worker processes and
+  collects the histograms per block (by region) and per set (by band), with
+  the counts of every frame;
+* ``save_hist`` and ``load_hist`` keep that result as ``hist.npz``.
+
 The tool runs many worker processes, so each keeps its math libraries to one
 thread. The settings below come before numpy is imported.
 """
@@ -48,9 +65,13 @@ import os
 for _name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ.setdefault(_name, '1')
 
+import multiprocessing  # noqa: E402
 import os.path as osp  # noqa: E402
+import pickle  # noqa: E402
 import sys  # noqa: E402
-from typing import Dict, List, Mapping, Tuple  # noqa: E402
+import time  # noqa: E402
+from typing import Callable, Dict, List, Mapping  # noqa: E402
+from typing import Optional, Tuple  # noqa: E402
 
 _REPO_ROOT = osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__))))
 sys.path.insert(0, osp.dirname(osp.abspath(__file__)))
@@ -60,9 +81,15 @@ sys.path.insert(0, _REPO_ROOT)
 import numpy as np  # noqa: E402
 from mmengine.config import Config  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
+import center_boundary_stats as S  # noqa: E402
 import summarize_hierarchy_ablation as sha  # noqa: E402
 from sweep_bipartitions import CLASSES, canonical  # noqa: E402
 from sweep_bipartitions import partition_name, subsets_to_mask  # noqa: E402
+# The import pulls in mmcv, mmdet3d and torch (about 1.2 GB of resident
+# memory). It stays at module level, so that the parent imports it once before
+# the pool forks, and the workers share those pages instead of each importing
+# its own copy.
+from datasets.transforms.dso_loading import read_dso_ply  # noqa: E402
 
 OOD_RAW_IDS = (17, 28)  # raw ids of Stop and Others, the OOD classes
 IGNORE_INDEX = 24  # the train id that the label map gives to ignored raw ids
@@ -86,7 +113,21 @@ SPLITS_COLUMNS = (('rank', 'name', 'ids_A', 'names_A')
                   + tuple(f'improvement_{key}' for key in SET_LOG_SUFFIX)
                   + ('worst', ))
 
+# The two sets of the analysis, in the order of every per-set axis, Test first.
+# Test + Cetran is not a third set: it is their sum. Each set's logit dump is a
+# folder of the dump root, and its info pkl is a file of the data root.
+SETS = ('test', 'cetran')
+SET_SOURCES = {'test': ('logits_test', 'dso_infos_test.pkl'),
+               'cetran': ('logits', 'dso_infos_cetran.pkl')}
+# The keys of the dict that accumulate() returns and hist.npz stores.
+HIST_KEYS = ('score_names', 'limit', 'block_hist', 'band_hist', 'energy_out',
+             'block_set', 'block_sequence', 'block_first', 'block_last',
+             'frame_set', 'frame_index', 'frame_block', 'frame_sample_id',
+             'frame_n_points', 'frame_n_id', 'frame_n_ood', 'frame_n_ignored',
+             'frame_n_boundary_id', 'frame_n_boundary_ood', 'frame_seconds')
+
 _CHUNK = 65536  # points per chunk in frame_scores
+_INT32_LIMIT = 2 ** 31  # block_hist is int32: a count must stay below this
 
 
 class AlignmentError(ValueError):
@@ -125,9 +166,11 @@ def check_alignment(dump: Mapping[str, np.ndarray], ply: np.ndarray,
 
     ``dump`` holds ``logits``, ``ood``, ``valid``, ``mapped`` and
     ``lidar_path``; ``ply`` is the structured array of ``read_dso_ply``;
-    ``ply_path`` is the path that the info pkl gives for this frame. The checks
+    ``ply_path`` is
+    ``os.path.join(data_root, entry['lidar_points']['lidar_path'])``, the
+    ``data/dso/...`` form that the dump's own ``lidar_path`` stores. The checks
     run in this order, and each message starts with ``<sample_id>: <check>``
-    and names no other check:
+    and names no later check:
 
     * ``points``: every per-point array of the dump has the PLY's length;
     * ``logits``: every logit is finite;
@@ -426,3 +469,377 @@ def read_splits_tsv(path: str) -> List[Dict]:
         split['worst'] = float(cells[-1])
         splits.append(split)
     return splits
+
+
+# ------------------------------------------------------------------ frames
+def list_frames(dump_root: str, data_root: str,
+                limit: Optional[int] = None) -> List[Dict]:
+    """The frames of both sets, Test first, each set in info-pkl order.
+
+    A set's dump is the folder ``SET_SOURCES[set][0]`` of ``dump_root``, with
+    one ``*.npz`` per frame, and its info pkl is the file
+    ``SET_SOURCES[set][1]`` of ``data_root``. Frame i of the pkl goes with the
+    i-th of the sorted npz files; ``check_alignment`` verifies that pairing
+    frame by frame. Each item has:
+
+    * ``set`` (``'test'`` or ``'cetran'``) and ``index``, the position of the
+      frame within its set;
+    * ``npz``, the dump file, and ``ply``, the annotation PLY:
+      ``os.path.join(data_root, entry['lidar_points']['lidar_path'])``;
+    * ``sequence``, the PLY's folder name, ``frame_id``, its file stem, and
+      ``sample_id``, ``<sequence>/<frame_id>``;
+    * ``block``: the number of its block of 50 frames (``assign_blocks``),
+      counted over both sets, so that Test's blocks come first. A block never
+      crosses a sequence or a set.
+
+    ``limit`` keeps the first ``limit // 2`` frames of each set, for a smoke
+    run, and numbers the blocks of the frames it keeps. It is at least 2, and
+    each set needs that many frames. Without a limit, a dump whose number of
+    npz files differs from its pkl's number of frames raises ``ValueError``,
+    and a dump folder that does not exist ``FileNotFoundError``.
+    """
+    if limit is not None and limit < 2:
+        raise ValueError(
+            f'limit must be at least 2, one frame of each set, got {limit}')
+    frames = []
+    n_blocks = 0
+    for set_key in SETS:
+        folder, pkl = SET_SOURCES[set_key]
+        dump_dir = osp.join(dump_root, folder)
+        if not osp.isdir(dump_dir):
+            raise FileNotFoundError(
+                f'{set_key}: the dump folder {dump_dir} does not exist')
+        npz = sorted(name for name in os.listdir(dump_dir)
+                     if name.endswith('.npz'))
+        with open(osp.join(data_root, pkl), 'rb') as fh:
+            entries = pickle.load(fh)['data_list']
+        if limit is None:
+            if len(npz) != len(entries):
+                raise ValueError(
+                    f'{set_key}: the dump {dump_dir} has {len(npz)} npz files '
+                    f'but {pkl} lists {len(entries)} frames')
+            n = len(entries)
+        else:
+            n = limit // 2
+            if min(len(npz), len(entries)) < n:
+                raise ValueError(
+                    f'limit {limit} needs {n} frames of {set_key}, but the '
+                    f'dump {dump_dir} has {len(npz)} npz files and {pkl} '
+                    f'lists {len(entries)} frames')
+        first = len(frames)
+        for index in range(n):
+            ply = osp.join(data_root,
+                           entries[index]['lidar_points']['lidar_path'])
+            sequence = osp.basename(osp.dirname(ply))
+            frame_id = osp.splitext(osp.basename(ply))[0]
+            frames.append(dict(
+                set=set_key, index=index, npz=osp.join(dump_dir, npz[index]),
+                ply=ply, sample_id=f'{sequence}/{frame_id}',
+                sequence=sequence, frame_id=frame_id))
+        blocks = S.assign_blocks([f['sequence'] for f in frames[first:]])
+        for frame, block in zip(frames[first:], blocks):
+            frame['block'] = n_blocks + int(block)
+        n_blocks += int(blocks.max()) + 1 if len(blocks) else 0
+    return frames
+
+
+def analyse_frame(frame: Dict, lut: np.ndarray,
+                  masks: np.ndarray) -> Dict[str, np.ndarray]:
+    """Everything the analysis needs from one frame, from its files.
+
+    ``frame`` is an item of ``list_frames``, ``lut`` the map of ``label_lut``
+    and ``masks`` the side-A masks of ``split_masks``. It reads the dump and
+    the PLY (only read), runs ``check_alignment``, which raises
+    ``AlignmentError`` for a frame that does not line up, and then computes
+    ``eval_labels``, ``edge_distance`` over all the points,
+    ``regions_and_bands`` and ``frame_scores``. The result holds, for the N
+    points of the frame:
+
+    * ``xyz``: float32 [N, 3];
+    * ``labels``: uint8 [N], the evaluation labels (24 OOD, 25 ignored);
+    * ``d``: float32 [N], the edge distance in metres, at most 3;
+    * ``region`` and ``band``: uint8 [N], see ``regions_and_bands``;
+    * ``valid``: bool [N], the points that count in a metric (not ignored);
+    * ``scores``: float64 [2 + S, N], see ``frame_scores``.
+
+    It keeps no state, so a pool worker and any other caller can use it.
+    """
+    with np.load(frame['npz']) as npz:
+        dump = {key: npz[key] for key in npz.files}
+    ply = read_dso_ply(frame['ply'])
+    check_alignment(dump, ply, lut, frame['ply'], frame['sample_id'])
+    xyz = np.stack([ply['x'], ply['y'], ply['z']], axis=1)
+    labels = eval_labels(dump['mapped'], dump['ood'])
+    d = edge_distance(xyz, labels)
+    region, band = regions_and_bands(d)
+    return dict(xyz=xyz, labels=labels, d=d, region=region, band=band,
+                valid=labels != IGNORED_LABEL,
+                scores=frame_scores(dump['logits'], masks))
+
+
+def frame_histogram(data: Dict[str, np.ndarray],
+                    axis: Dict[str, object]) -> Tuple[np.ndarray, int]:
+    """Count the valid points of an analysed frame in the fine bins.
+
+    ``data`` is the result of ``analyse_frame`` and ``axis`` the score axis of
+    ``center_boundary_stats.score_axis``. Returns ``(hist, energy_out)``:
+
+    * ``hist``, int64 [2 (ID, OOD), 5 (distance band), B], with the bins of
+      all the scores one after the other, as ``axis['offsets']`` lays them
+      out. Each valid point is counted once in every score;
+    * ``energy_out``, the number of valid Energy values outside the Energy
+      bins. ``bin_index`` clips them silently into the end bins, so they are
+      counted here before they are binned.
+    """
+    valid = data['valid']
+    n_band = len(BAND_NAMES)
+    base = ((data['labels'][valid] == OOD_LABEL).astype(np.int64) * n_band
+            + data['band'][valid])  # the (label, band) cell of each point
+    offsets = axis['offsets']
+    hist = np.zeros((2, n_band, int(offsets[-1])), dtype=np.int64)
+    energy_out = 0
+    for k, kind in enumerate(axis['kinds']):
+        edges = S.fine_edges(kind)
+        values = data['scores'][k][valid]
+        if kind == 'energy':
+            energy_out += int(np.count_nonzero(
+                (values < edges[0]) | (values > edges[-1])))
+        n_bins = len(edges) - 1
+        cell = S.bin_index(values, edges)
+        cell += base * n_bins  # one flat index per (label, band, bin)
+        counts = np.bincount(cell, minlength=2 * n_band * n_bins)
+        hist[:, :, offsets[k]:offsets[k + 1]] = counts.reshape(
+            2, n_band, n_bins)
+    return hist, energy_out
+
+
+def _frame_counts(data: Dict[str, np.ndarray]) -> Tuple[int, ...]:
+    """Points, ID, OOD, ignored, boundary ID and boundary OOD of a frame."""
+    labels, valid = data['labels'], data['valid']
+    ood = labels == OOD_LABEL
+    is_id = valid & ~ood
+    boundary = data['region'] == S.BOUNDARY
+    return (len(labels), int(np.count_nonzero(is_id)),
+            int(np.count_nonzero(ood)), int(np.count_nonzero(~valid)),
+            int(np.count_nonzero(boundary & is_id)),
+            int(np.count_nonzero(boundary & ood)))
+
+
+# -------------------------------------------------------------- accumulate
+_WORKER = {}  # what a process needs for a block: lut, masks and axis
+
+
+def _init_worker(lut: np.ndarray, masks: np.ndarray,
+                 axis: Dict[str, object]) -> None:
+    """Pool initializer: keep the label map, the masks and the score axis."""
+    _WORKER.update(lut=lut, masks=masks, axis=axis)
+
+
+def _run_block(task: Tuple[int, List[Tuple[int, Dict]]]):
+    """Process one block: the work of one pool task.
+
+    ``task`` is ``(block, [(position, frame), ...])``, with ``position`` the
+    frame's place in the list that ``accumulate`` got. Returns ``(block, hist,
+    energy_out, stats)``: the block's int64 [2, 5, B] histogram (the sum of
+    ``frame_histogram``), the Energy count, and for each frame ``(position,
+    counts, seconds)`` with the ``_frame_counts`` and the time it took.
+    """
+    block, items = task
+    axis = _WORKER['axis']
+    hist = np.zeros((2, len(BAND_NAMES), int(axis['offsets'][-1])), np.int64)
+    energy_out = 0
+    stats = []
+    for position, frame in items:
+        start = time.perf_counter()
+        data = analyse_frame(frame, _WORKER['lut'], _WORKER['masks'])
+        frame_hist, frame_energy_out = frame_histogram(data, axis)
+        hist += frame_hist
+        energy_out += frame_energy_out
+        stats.append((position, _frame_counts(data),
+                      time.perf_counter() - start))
+    return block, hist, energy_out, stats
+
+
+def print_progress(line: str) -> None:
+    """Print a progress line at once, so that a log file follows the run."""
+    print(line, flush=True)
+
+
+def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
+               limit: Optional[int] = None,
+               progress: Optional[Callable[[str], None]] = print_progress
+               ) -> Dict:
+    """Add every frame to the fine histograms of its block.
+
+    ``frames`` is the result of ``list_frames``, ``splits`` that of
+    ``robust_splits`` (or ``read_splits_tsv``). The scores are the ones of
+    ``score_axis``: flat MSP, flat Energy, then the splits in order. ``limit``
+    is the one that ``list_frames`` got; it is stored so that a later run can
+    tell what a ``hist.npz`` was built from.
+
+    There is one pool task per block, the largest block first. With
+    ``workers == 1`` the blocks run in this process instead. Any frame that
+    does not line up with its PLY stops the run with ``AlignmentError``. Each
+    time a block is done the parent calls ``progress`` (``print_progress`` by
+    default, ``None`` for silence) with a line like ``block 12/73 (test,
+    <sequence>, 50 frames) done: 600/3605 frames, 412 s``, where 12 counts the
+    blocks done so far.
+
+    The result is a dict with the arrays below. Strings are numpy unicode
+    arrays, so that the result is the same as ``load_hist`` gives back after
+    ``save_hist``. B is the number of bins of all the scores together.
+
+    * ``score_names`` and ``limit`` (-1 for none);
+    * ``block_hist``: int32 [n_blocks, 2 (ID, OOD), 2 (center, boundary), B],
+      the points of each block;
+    * ``band_hist``: int64 [2 (test, cetran), 2 (ID, OOD), 5 (distance band),
+      B], the points of each set;
+    * ``energy_out``: int64 [2 (test, cetran)], the valid Energy values
+      outside the Energy bins, which a good run has none of;
+    * per block: ``block_set`` (int8, 0 test and 1 cetran), ``block_sequence``
+      and ``block_first`` / ``block_last``, the first and the last
+      ``frame_index`` of the block, both included;
+    * per frame, in the order of ``frames``: ``frame_set`` (int8),
+      ``frame_index``, ``frame_block``, ``frame_sample_id``, the counts of
+      points (``frame_n_points``), ID, OOD and ignored points and of boundary
+      ID and boundary OOD points, and ``frame_seconds``, the time its worker
+      spent on it.
+    """
+    if workers < 1:
+        raise ValueError(f'workers must be at least 1, got {workers}')
+    if not frames:
+        raise ValueError('no frames to accumulate')
+    if limit is not None and len(frames) > limit:
+        raise ValueError(f'{len(frames)} frames cannot come from a limit '
+                         f'of {limit}')
+    axis = S.score_axis([split['name'] for split in splits])
+    masks, lut = split_masks(splits), label_lut()
+    n_bins = int(axis['offsets'][-1])
+
+    members = {}  # block -> the positions of its frames
+    for position, frame in enumerate(frames):
+        members.setdefault(frame['block'], []).append(position)
+    n_blocks = len(members)
+    if sorted(members) != list(range(n_blocks)):
+        raise ValueError(f'the blocks of the frames must be numbered 0 to '
+                         f'{n_blocks - 1} without gaps, got {sorted(members)}')
+    block_set = np.zeros(n_blocks, dtype=np.int8)
+    block_sequence, block_first, block_last = [], [], []
+    for block in range(n_blocks):
+        group = [frames[position] for position in members[block]]
+        sets = {frame['set'] for frame in group}
+        sequences = {frame['sequence'] for frame in group}
+        if len(sets) != 1 or len(sequences) != 1:
+            raise ValueError(
+                f'block {block} must lie in one sequence of one set, but it '
+                f'has the sets {sorted(sets)} and the sequences '
+                f'{sorted(sequences)}')
+        block_set[block] = SETS.index(group[0]['set'])
+        block_sequence.append(group[0]['sequence'])
+        block_first.append(min(frame['index'] for frame in group))
+        block_last.append(max(frame['index'] for frame in group))
+    # the largest block first, so that the last blocks to start are small
+    order = sorted(range(n_blocks), key=lambda b: (-len(members[b]), b))
+    tasks = [(block, [(position, frames[position])
+                      for position in members[block]]) for block in order]
+
+    block_hist = np.zeros((n_blocks, 2, 2, n_bins), dtype=np.int32)
+    band_hist = np.zeros((len(SETS), 2, len(BAND_NAMES), n_bins), np.int64)
+    energy_out = np.zeros(len(SETS), dtype=np.int64)
+    frame_counts = np.zeros((6, len(frames)), dtype=np.int64)
+    frame_seconds = np.zeros(len(frames), dtype=np.float64)
+
+    start = time.perf_counter()
+    pool = None
+    try:
+        if workers == 1:
+            _init_worker(lut, masks, axis)
+            results = map(_run_block, tasks)
+        else:
+            # Forked after the imports at the top, so the workers share those
+            # pages, and after score_axis has built the cached fine edges.
+            pool = multiprocessing.Pool(
+                min(workers, n_blocks), initializer=_init_worker,
+                initargs=(lut, masks, axis))
+            results = pool.imap_unordered(_run_block, tasks)
+        done_blocks = done_frames = 0
+        for block, hist, block_energy_out, stats in results:
+            set_index = int(block_set[block])
+            boundary, center = hist[:, :2].sum(axis=1), hist[:, 2:].sum(axis=1)
+            if max(boundary.max(), center.max()) >= _INT32_LIMIT:
+                raise OverflowError(
+                    f'block {block} has a count of 2**31 or more in one bin, '
+                    'which block_hist (int32) cannot hold')
+            block_hist[block, :, S.BOUNDARY] = boundary
+            block_hist[block, :, S.CENTER] = center
+            band_hist[set_index] += hist
+            energy_out[set_index] += block_energy_out
+            for position, counts, seconds in stats:
+                frame_counts[:, position] = counts
+                frame_seconds[position] = seconds
+            done_blocks += 1
+            done_frames += len(stats)
+            if progress is not None:
+                progress(
+                    f'block {done_blocks}/{n_blocks} ({SETS[set_index]}, '
+                    f'{block_sequence[block]}, {len(stats)} frames) done: '
+                    f'{done_frames}/{len(frames)} frames, '
+                    f'{time.perf_counter() - start:.0f} s')
+    finally:
+        _WORKER.clear()
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+
+    return dict(
+        score_names=np.array(axis['names']),
+        limit=-1 if limit is None else int(limit),
+        block_hist=block_hist, band_hist=band_hist, energy_out=energy_out,
+        block_set=block_set, block_sequence=np.array(block_sequence),
+        block_first=np.array(block_first, dtype=np.int64),
+        block_last=np.array(block_last, dtype=np.int64),
+        frame_set=np.array([SETS.index(f['set']) for f in frames], np.int8),
+        frame_index=np.array([f['index'] for f in frames], dtype=np.int64),
+        frame_block=np.array([f['block'] for f in frames], dtype=np.int64),
+        frame_sample_id=np.array([f['sample_id'] for f in frames]),
+        frame_n_points=frame_counts[0], frame_n_id=frame_counts[1],
+        frame_n_ood=frame_counts[2], frame_n_ignored=frame_counts[3],
+        frame_n_boundary_id=frame_counts[4],
+        frame_n_boundary_ood=frame_counts[5], frame_seconds=frame_seconds)
+
+
+def save_hist(path: str, acc: Dict) -> None:
+    """Store the result of ``accumulate`` as an uncompressed npz.
+
+    Strings may be numpy unicode arrays or plain lists of strings. The file is
+    written under a temporary name and moved into place, so that an
+    interrupted save leaves no partial ``hist.npz``.
+    """
+    arrays = {}
+    for key, value in acc.items():
+        array = np.asarray(value)
+        if array.dtype == object:
+            raise ValueError(f'{key!r} cannot be stored: it is neither a '
+                             'number array nor a string array')
+        arrays[key] = array
+    temporary = path + '.tmp'
+    with open(temporary, 'wb') as fh:
+        np.savez(fh, **arrays)
+    os.replace(temporary, path)
+
+
+def load_hist(path: str) -> Dict:
+    """Read a ``hist.npz`` back into the dict that ``accumulate`` returns.
+
+    The arrays keep their dtypes, strings come back as numpy unicode arrays
+    and ``limit`` as an int. A file that lacks any of ``HIST_KEYS`` raises
+    ``ValueError`` naming them.
+    """
+    with np.load(path) as npz:
+        acc = {key: npz[key] for key in npz.files}
+    missing = [key for key in HIST_KEYS if key not in acc]
+    if missing:
+        raise ValueError(f'{path} is not a hist.npz of this tool: it lacks '
+                         f'{missing}')
+    acc['limit'] = int(acc['limit'])
+    return acc
