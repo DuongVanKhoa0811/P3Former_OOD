@@ -16,6 +16,7 @@ import contextlib
 import csv
 import glob
 import math
+import multiprocessing.process as mp_process
 import os
 import re
 import shutil
@@ -462,10 +463,18 @@ def test_alignment_failure_is_fatal():
             whole = fh.read()
         with open(npz, 'wb') as fh:
             fh.write(whole[:len(whole) // 2])
-        for workers in (1, 2):
-            with pytest.raises(RuntimeError, match=r'^\(2026-01-01\) Seq C/00000003 \(.*r0_000003\.npz\): ') as error:
-                CB.accumulate(frames, ds['splits'], workers=workers, progress=None)
-            assert not isinstance(error.value, CB.AlignmentError)
+        # An error stops no worker: one killed halfway through sending its result would leave the executor, which still
+        # reads results, waiting for the rest of the message for ever. The running blocks are left to finish.
+        terminated, real_terminate = [], mp_process.BaseProcess.terminate
+        mp_process.BaseProcess.terminate = lambda self: (terminated.append(self.pid), real_terminate(self))[1]
+        try:
+            for workers in (1, 2):
+                with pytest.raises(RuntimeError, match=r'^\(2026-01-01\) Seq C/00000003 \(.*r0_000003\.npz\): ') as error:
+                    CB.accumulate(frames, ds['splits'], workers=workers, progress=None)
+                assert not isinstance(error.value, CB.AlignmentError)
+        finally:
+            mp_process.BaseProcess.terminate = real_terminate
+        assert terminated == []
         os.remove(sorted(glob.glob(os.path.join(tmp, 'dump', 'logits_test', '*.npz')))[-1])
         with pytest.raises(ValueError, match='logits_test'):
             CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'])

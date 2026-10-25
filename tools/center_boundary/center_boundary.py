@@ -56,7 +56,9 @@ steps read:
   collects the histograms per block (by region) and per set (by band), with
   the counts of every frame. A worker that dies (killed for lack of memory,
   or a crash) raises ``BrokenProcessPool`` in the parent, and any other error
-  of a frame names the frame;
+  of a frame names the frame. After an error the blocks not yet started are
+  cancelled, and the error is raised once the blocks already running have
+  finished;
 * ``save_hist`` and ``load_hist`` keep that result as ``hist.npz``.
 
 The results come from the histograms alone:
@@ -715,21 +717,6 @@ def _collect(futures: set) -> Iterator:
         yield future.result()
 
 
-def _stop_workers(executor: ProcessPoolExecutor, futures: set) -> None:
-    """Stop a pool after a failure: cancel the waiting blocks, kill the rest.
-
-    A running block takes minutes, and Python 3.8's executor cannot stop one,
-    so the workers are terminated through its process table. (A block that
-    sits in the call queue counts as running; it is cancelled with the rest
-    once its worker is gone.)
-    """
-    for future in futures:
-        future.cancel()
-    processes = getattr(executor, '_processes', None) or {}
-    for process in list(processes.values()):
-        process.terminate()
-
-
 def print_progress(line: str) -> None:
     """Print a progress line at once, so that a log file follows the run."""
     print(line, flush=True)
@@ -755,10 +742,14 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
     dies without raising, killed by the kernel for lack of memory or by a
     crash, makes the executor raise ``BrokenProcessPool`` here instead of
     leaving the run waiting for a result that never comes. After any of these
-    errors the other workers are stopped. Each time a block is done the parent
-    calls ``progress`` (``print_progress`` by default, ``None`` for silence)
-    with a line like ``block 12/73 (test, <sequence>, 50 frames) done:
-    600/3605 frames, 412 s``, where 12 counts the blocks done so far.
+    errors the blocks not yet started are cancelled, and the error is raised
+    once the blocks already running have finished, which can take about two
+    block times (a running block cannot be stopped, and killing its worker
+    could leave the executor waiting for ever for the rest of a result that
+    the worker was halfway through sending). Each time a block is done the
+    parent calls ``progress`` (``print_progress`` by default, ``None`` for
+    silence) with a line like ``block 12/73 (test, <sequence>, 50 frames)
+    done: 600/3605 frames, 412 s``, where 12 counts the blocks done so far.
 
     The result is a dict with the arrays below. Strings are numpy unicode
     arrays, so that the result is the same as ``load_hist`` gives back after
@@ -863,8 +854,14 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
                     f'{done_frames}/{len(frames)} frames, '
                     f'{time.perf_counter() - start:.0f} s')
     except BaseException:
-        if executor is not None:
-            _stop_workers(executor, futures)
+        # Cancel the blocks that have not started. The running ones are left
+        # to finish, and their workers must not be killed: one may be halfway
+        # through sending its result, and the executor's thread, which still
+        # reads results, would wait for the rest of that message for ever (this
+        # process holds the write end of the pipe, so no end of file comes).
+        # The finally clause waits for the running blocks instead.
+        for future in futures:
+            future.cancel()
         raise
     finally:
         _WORKER.clear()
