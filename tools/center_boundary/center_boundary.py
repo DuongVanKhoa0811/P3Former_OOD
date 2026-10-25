@@ -54,8 +54,22 @@ steps read:
   outside their bins;
 * ``accumulate`` runs both for every block in a pool of worker processes and
   collects the histograms per block (by region) and per set (by band), with
-  the counts of every frame;
+  the counts of every frame. A worker that dies (killed for lack of memory,
+  or a crash) raises ``BrokenProcessPool`` in the parent, and any other error
+  of a frame names the frame;
 * ``save_hist`` and ``load_hist`` keep that result as ``hist.npz``.
+
+The results come from the histograms alone:
+
+* ``set_hists`` adds the blocks of each set (Test, Cetran, and the two
+  together) into histograms by region and by distance band;
+* ``summarise`` writes the three tables of the analysis. ``metrics.tsv``
+  holds AUROC, AP, FPR@95, both KL divergences and J for every set, score and
+  subset of points (all, center, boundary and each distance band).
+  ``bootstrap.tsv`` holds the center-minus-boundary differences of J and AUROC
+  with their block-bootstrap intervals and the verdict on the set.
+  ``verdict.tsv`` holds the verdict on each score. It also returns the tau95
+  thresholds and the coarse bins that the later steps use.
 
 The tool runs many worker processes, so each keeps its math libraries to one
 thread. The settings below come before numpy is imported.
@@ -65,12 +79,12 @@ import os
 for _name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ.setdefault(_name, '1')
 
-import multiprocessing  # noqa: E402
 import os.path as osp  # noqa: E402
 import pickle  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
-from typing import Callable, Dict, List, Mapping  # noqa: E402
+from concurrent.futures import ProcessPoolExecutor, as_completed  # noqa: E402
+from typing import Callable, Dict, Iterator, List, Mapping  # noqa: E402
 from typing import Optional, Tuple  # noqa: E402
 
 _REPO_ROOT = osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__))))
@@ -125,6 +139,24 @@ HIST_KEYS = ('score_names', 'limit', 'block_hist', 'band_hist', 'energy_out',
              'frame_set', 'frame_index', 'frame_block', 'frame_sample_id',
              'frame_n_points', 'frame_n_id', 'frame_n_ood', 'frame_n_ignored',
              'frame_n_boundary_id', 'frame_n_boundary_ood', 'frame_seconds')
+
+# The sets of the tables: Test, Cetran, and Test + Cetran, their sum. Only the
+# first two vote on a score. The subsets of a set's points that each table row
+# covers: all of them, the center points, the boundary points, and the points
+# of one distance band.
+SET_KEYS = ('test', 'cetran', 'test_cetran')
+SUBSETS = ('all', 'center', 'boundary', *BAND_NAMES)
+METRICS_COLUMNS = ('set', 'score', 'subset', 'n_id', 'n_ood', 'auroc', 'ap',
+                   'fpr95', 'kl_id_ood', 'kl_ood_id', 'j')
+BOOTSTRAP_COLUMNS = ('set', 'score', 'dj', 'dj_lo', 'dj_hi', 'dauroc',
+                     'dauroc_lo', 'dauroc_hi', 'set_verdict')
+VERDICT_COLUMNS = ('score', 'test', 'cetran', 'test_cetran', 'verdict')
+# AUROC, AP and FPR@95 are written in percent, the KLs and J in nats, and the
+# difference of AUROC in percentage points.
+_TABLE_FORMATS = dict(
+    auroc='%.4f', ap='%.4f', fpr95='%.4f', kl_id_ood='%.6f', kl_ood_id='%.6f',
+    j='%.6f', dj='%.6f', dj_lo='%.6f', dj_hi='%.6f', dauroc='%.4f',
+    dauroc_lo='%.4f', dauroc_hi='%.4f')
 
 _CHUNK = 65536  # points per chunk in frame_scores
 _INT32_LIMIT = 2 ** 31  # block_hist is int32: a count must stay below this
@@ -643,6 +675,11 @@ def _run_block(task: Tuple[int, List[Tuple[int, Dict]]]):
     energy_out, stats)``: the block's int64 [2, 5, B] histogram (the sum of
     ``frame_histogram``), the Energy count, and for each frame ``(position,
     counts, seconds)`` with the ``_frame_counts`` and the time it took.
+
+    An ``AlignmentError`` passes unchanged: its message names the frame. Any
+    other error of a frame (a damaged file, say, whose own message names no
+    path) becomes a ``RuntimeError`` that starts with the frame's sample id and
+    dump file.
     """
     block, items = task
     axis = _WORKER['axis']
@@ -651,13 +688,46 @@ def _run_block(task: Tuple[int, List[Tuple[int, Dict]]]):
     stats = []
     for position, frame in items:
         start = time.perf_counter()
-        data = analyse_frame(frame, _WORKER['lut'], _WORKER['masks'])
-        frame_hist, frame_energy_out = frame_histogram(data, axis)
+        try:
+            data = analyse_frame(frame, _WORKER['lut'], _WORKER['masks'])
+            frame_hist, frame_energy_out = frame_histogram(data, axis)
+            counts = _frame_counts(data)
+        except AlignmentError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                f"{frame['sample_id']} ({frame['npz']}): {exc!r}") from exc
         hist += frame_hist
         energy_out += frame_energy_out
-        stats.append((position, _frame_counts(data),
-                      time.perf_counter() - start))
+        stats.append((position, counts, time.perf_counter() - start))
     return block, hist, energy_out, stats
+
+
+def _collect(futures: set) -> Iterator:
+    """The results of the futures in the order they finish.
+
+    Each finished future leaves ``futures`` before its result is yielded, so
+    the result can be freed once the caller is done with it, and what stays in
+    ``futures`` is the work not yet collected.
+    """
+    for future in as_completed(list(futures)):
+        futures.discard(future)
+        yield future.result()
+
+
+def _stop_workers(executor: ProcessPoolExecutor, futures: set) -> None:
+    """Stop a pool after a failure: cancel the waiting blocks, kill the rest.
+
+    A running block takes minutes, and Python 3.8's executor cannot stop one,
+    so the workers are terminated through its process table. (A block that
+    sits in the call queue counts as running; it is cancelled with the rest
+    once its worker is gone.)
+    """
+    for future in futures:
+        future.cancel()
+    processes = getattr(executor, '_processes', None) or {}
+    for process in list(processes.values()):
+        process.terminate()
 
 
 def print_progress(line: str) -> None:
@@ -677,13 +747,18 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
     is the one that ``list_frames`` got; it is stored so that a later run can
     tell what a ``hist.npz`` was built from.
 
-    There is one pool task per block, the largest block first. With
-    ``workers == 1`` the blocks run in this process instead. Any frame that
-    does not line up with its PLY stops the run with ``AlignmentError``. Each
-    time a block is done the parent calls ``progress`` (``print_progress`` by
-    default, ``None`` for silence) with a line like ``block 12/73 (test,
-    <sequence>, 50 frames) done: 600/3605 frames, 412 s``, where 12 counts the
-    blocks done so far.
+    There is one task per block, the largest block first, in a
+    ``ProcessPoolExecutor``; with ``workers == 1`` the blocks run in this
+    process instead. Any frame that does not line up with its PLY stops the
+    run with ``AlignmentError``, and any other error of a frame with a
+    ``RuntimeError`` that names the frame (see ``_run_block``). A worker that
+    dies without raising, killed by the kernel for lack of memory or by a
+    crash, makes the executor raise ``BrokenProcessPool`` here instead of
+    leaving the run waiting for a result that never comes. After any of these
+    errors the other workers are stopped. Each time a block is done the parent
+    calls ``progress`` (``print_progress`` by default, ``None`` for silence)
+    with a line like ``block 12/73 (test, <sequence>, 50 frames) done:
+    600/3605 frames, 412 s``, where 12 counts the blocks done so far.
 
     The result is a dict with the arrays below. Strings are numpy unicode
     arrays, so that the result is the same as ``load_hist`` gives back after
@@ -750,7 +825,8 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
     frame_seconds = np.zeros(len(frames), dtype=np.float64)
 
     start = time.perf_counter()
-    pool = None
+    executor = None
+    futures = set()
     try:
         if workers == 1:
             _init_worker(lut, masks, axis)
@@ -758,10 +834,11 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
         else:
             # Forked after the imports at the top, so the workers share those
             # pages, and after score_axis has built the cached fine edges.
-            pool = multiprocessing.Pool(
+            executor = ProcessPoolExecutor(
                 min(workers, n_blocks), initializer=_init_worker,
                 initargs=(lut, masks, axis))
-            results = pool.imap_unordered(_run_block, tasks)
+            futures = {executor.submit(_run_block, task) for task in tasks}
+            results = _collect(futures)
         done_blocks = done_frames = 0
         for block, hist, block_energy_out, stats in results:
             set_index = int(block_set[block])
@@ -785,11 +862,14 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
                     f'{block_sequence[block]}, {len(stats)} frames) done: '
                     f'{done_frames}/{len(frames)} frames, '
                     f'{time.perf_counter() - start:.0f} s')
+    except BaseException:
+        if executor is not None:
+            _stop_workers(executor, futures)
+        raise
     finally:
         _WORKER.clear()
-        if pool is not None:
-            pool.terminate()
-            pool.join()
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     return dict(
         score_names=np.array(axis['names']),
@@ -843,3 +923,247 @@ def load_hist(path: str) -> Dict:
                          f'{missing}')
     acc['limit'] = int(acc['limit'])
     return acc
+
+
+# ------------------------------------------------------------------ tables
+def set_hists(acc: Dict) -> Dict[str, Dict[str, np.ndarray]]:
+    """The histograms of each set of ``SET_KEYS``, by region and by band.
+
+    ``acc`` is the result of ``accumulate`` or ``load_hist``. Each set has
+
+    * ``region``: int64 [2 (ID, OOD), 2 (center, boundary), B], the sum of the
+      set's blocks;
+    * ``band``: int64 [2 (ID, OOD), 5 (distance band), B], the set's band
+      histogram.
+
+    ``test_cetran`` is the sum of ``test`` and ``cetran``. The two views count
+    the same points, so the ``region`` of a set summed over its two regions
+    equals its ``band`` summed over its five bands.
+    """
+    hists = {}
+    for index, key in enumerate(SETS):
+        in_set = acc['block_set'] == index
+        hists[key] = dict(
+            region=acc['block_hist'][in_set].sum(axis=0, dtype=np.int64),
+            band=np.array(acc['band_hist'][index], dtype=np.int64))
+    hists['test_cetran'] = {
+        part: hists['test'][part] + hists['cetran'][part]
+        for part in ('region', 'band')}
+    return hists
+
+
+def _subset_hists(hists: Dict[str, np.ndarray],
+                  bins: slice) -> Dict[str, np.ndarray]:
+    """The histograms of one score, int64 [2 (ID, OOD), n], for each subset.
+
+    ``hists`` is an entry of ``set_hists`` and ``bins`` the score's slice of
+    the bin axis. The subsets are those of ``SUBSETS``: all the points (the
+    regions pooled), the center points, the boundary points, and each band.
+    """
+    region = hists['region'][:, :, bins]
+    band = hists['band'][:, :, bins]
+    subsets = {'all': region.sum(axis=1), 'center': region[:, S.CENTER],
+               'boundary': region[:, S.BOUNDARY]}
+    for index, name in enumerate(BAND_NAMES):
+        subsets[name] = band[:, index]
+    return subsets
+
+
+_BOOT = {}  # what a bootstrap process needs: the blocks, the axis, the cuts
+
+
+def _init_bootstrap(block_hist: np.ndarray, axis: Dict[str, object],
+                    cuts: List[np.ndarray]) -> None:
+    """Pool initializer of ``_bootstrap_deltas``."""
+    _BOOT.update(block_hist=block_hist, axis=axis, cuts=cuts)
+
+
+def _bootstrap_chunk(weights: np.ndarray) -> np.ndarray:
+    """The bootstrap deltas of some rows of the weights, in a pool process."""
+    return S.bootstrap_deltas(
+        _BOOT['block_hist'], weights, _BOOT['axis'], _BOOT['cuts'])
+
+
+def _bootstrap_deltas(block_hist: np.ndarray, weights: np.ndarray,
+                      axis: Dict[str, object], cuts: List[np.ndarray],
+                      workers: int) -> np.ndarray:
+    """``S.bootstrap_deltas``, with the rows of ``weights`` shared out.
+
+    A row of the result depends on its row of the weights alone, so the rows
+    can go to ``workers`` processes in consecutive chunks, and the result is
+    the same for every ``workers``. The processes are forked, so they read
+    ``block_hist`` where the parent has it.
+    """
+    n_chunks = min(workers, len(weights))
+    if n_chunks <= 1:
+        return S.bootstrap_deltas(block_hist, weights, axis, cuts)
+    with ProcessPoolExecutor(n_chunks, initializer=_init_bootstrap,
+                             initargs=(block_hist, axis, cuts)) as pool:
+        chunks = pool.map(_bootstrap_chunk, np.array_split(weights, n_chunks))
+        return np.concatenate(list(chunks))
+
+
+def _write_table(path: str, columns: Tuple[str, ...],
+                 rows: List[Dict]) -> None:
+    """Write dict rows as a tab-separated table under a header line.
+
+    Numbers use the format of ``_TABLE_FORMATS`` for their column, so NaN
+    comes out as ``nan``. The file is written under a temporary name and moved
+    into place.
+    """
+    lines = ['\t'.join(columns)]
+    for row in rows:
+        lines.append('\t'.join(
+            _TABLE_FORMATS.get(column, '%s') % row[column]
+            for column in columns))
+    temporary = path + '.tmp'
+    with open(temporary, 'w') as fh:
+        fh.write('\n'.join(lines) + '\n')
+    os.replace(temporary, path)
+
+
+def summarise(acc: Dict, splits: List[Dict], out_dir: str,
+              n_resamples: int = 1000, seed: int = 0,
+              workers: int = 1) -> Dict:
+    """Write ``metrics.tsv``, ``bootstrap.tsv`` and ``verdict.tsv``.
+
+    ``acc`` is the result of ``accumulate`` or ``load_hist``, made for the
+    ``splits`` given here, and ``out_dir`` an existing folder. The scores are
+    those of ``score_axis``: flat MSP, flat Energy, then the splits in order.
+    Everything comes from the histograms of ``set_hists``, for each set of
+    ``SET_KEYS``.
+
+    * **Bins.** For each set and score, the coarse bins of the KL divergences
+      (``coarse_cuts``) and tau95 (``tau95_index``) come from the histograms of
+      all the set's points, the regions pooled. Every subset and every
+      bootstrap resample of that set and score reuses those cuts. tau95 is the
+      fine edge at its index; a point is predicted OOD when its score is at
+      least tau95. A set with no ID point or no OOD point has no such bins and
+      raises ``ValueError``.
+    * ``metrics.tsv``: a row for each set, score and subset of ``SUBSETS``,
+      with the columns ``METRICS_COLUMNS``. The counts of ID and OOD points,
+      then AUROC, AP and FPR@95 in percent (``%.4f``), then KL(ID||OOD),
+      KL(OOD||ID) and J in nats (``%.6f``). A subset with no ID or no OOD
+      point has no metrics: they are ``nan``.
+    * ``bootstrap.tsv``: a row for each set and score, with the columns
+      ``BOOTSTRAP_COLUMNS``. ``dj`` is J(center) - J(boundary) in nats and
+      ``dauroc`` AUROC(center) - AUROC(boundary) in percentage points, both
+      from the whole set. Each comes with the 95% percentile interval of
+      ``n_resamples`` block-bootstrap resamples (``bootstrap_weights``, with
+      ``seed``): blocks are drawn with replacement within each sequence, and
+      each sequence keeps its block count. ``set_verdict`` is ``set_verdict``
+      of the two intervals. An interval over a resample with an empty subset
+      is ``nan`` in the file, and its verdict ``unclear``.
+    * ``verdict.tsv``: a row for each score, with the columns
+      ``VERDICT_COLUMNS``. They hold the three set verdicts and ``verdict``,
+      ``score_verdict`` of the Test and Cetran ones. Test + Cetran is shown
+      but does not vote.
+
+    ``workers`` shares the resamples among processes. The result does not
+    depend on it. The three files are written once everything is computed, so
+    a call that fails while computing leaves none. A missing ``out_dir`` raises
+    ``FileNotFoundError``, before anything is computed. An ``n_resamples`` or
+    ``workers`` below 1, or histograms made for other scores than these
+    splits give, raise ``ValueError``.
+
+    Returns a dict with
+
+    * ``tau_index``: for each set, int64 [n_scores], with n_scores = 2 + the
+      number of splits, in score order: flat MSP, flat Energy, then the
+      splits. Entry k is the index of tau95 among the fine edges of score k,
+      counted from the first bin of that score;
+    * ``tau``: the same for the thresholds, float64 [n_scores];
+    * ``cuts``: for each set, the list of n_scores arrays of coarse cuts (fine
+      bin indices within each score);
+    * ``verdicts``: the rows of ``verdict.tsv``, as dicts;
+    * ``headline``: ``supports``, ``contradicts`` and ``mixed``, the number of
+      splits (not counting the flat scores) under each verdict, and the
+      verdicts of ``flat-msp`` and ``flat-energy``.
+    """
+    if n_resamples < 1:
+        raise ValueError(f'n_resamples must be at least 1, got {n_resamples}')
+    if workers < 1:
+        raise ValueError(f'workers must be at least 1, got {workers}')
+    if not osp.isdir(out_dir):
+        raise FileNotFoundError(f'the output folder {out_dir} does not exist')
+    axis = S.score_axis([split['name'] for split in splits])
+    names, kinds, offsets = axis['names'], axis['kinds'], axis['offsets']
+    have = [str(name) for name in acc['score_names']]
+    if have != names:
+        raise ValueError(f'the histograms were made for the scores {have}, '
+                         f'but these splits give the scores {names}')
+    hists = set_hists(acc)
+
+    cuts, tau_index, tau, measured, metric_rows = {}, {}, {}, {}, []
+    for key in SET_KEYS:
+        cuts[key], indices = [], []
+        for k, name in enumerate(names):
+            subsets = _subset_hists(
+                hists[key], slice(int(offsets[k]), int(offsets[k + 1])))
+            pooled_id, pooled_ood = subsets['all'][S.ID], subsets['all'][S.OOD]
+            if not pooled_id.any() or not pooled_ood.any():
+                raise ValueError(
+                    f'set {key} has {pooled_id.sum()} ID and '
+                    f'{pooled_ood.sum()} OOD points ({name}); the bins of '
+                    'the KL divergences and tau95 need both')
+            cuts[key].append(S.coarse_cuts(pooled_id, pooled_ood))
+            indices.append(S.tau95_index(pooled_ood))
+            for subset in SUBSETS:
+                m = S.measures(subsets[subset][S.ID], subsets[subset][S.OOD],
+                               cuts[key][k])
+                measured[key, k, subset] = m
+                metric_rows.append(dict(
+                    set=key, score=name, subset=subset, n_id=m['n_id'],
+                    n_ood=m['n_ood'], auroc=100 * m['auroc'],
+                    ap=100 * m['ap'], fpr95=100 * m['fpr95'],
+                    kl_id_ood=m['kl_id_ood'], kl_ood_id=m['kl_ood_id'],
+                    j=m['j']))
+        tau_index[key] = np.array(indices, dtype=np.int64)
+        tau[key] = np.array(
+            [S.fine_edges(kinds[k])[i] for k, i in enumerate(indices)],
+            dtype=np.float64)
+
+    boot_rows, set_verdicts = [], {}
+    for key in SET_KEYS:
+        if key == 'test_cetran':
+            blocks = np.arange(len(acc['block_set']))
+        else:
+            blocks = np.flatnonzero(acc['block_set'] == SETS.index(key))
+        # a sequence of one set is never one of the other, whatever its name
+        sequences = [f"{SETS[acc['block_set'][b]]}/{acc['block_sequence'][b]}"
+                     for b in blocks]
+        weights = S.bootstrap_weights(sequences, n_resamples, seed)
+        deltas = _bootstrap_deltas(
+            acc['block_hist'][blocks], weights, axis, cuts[key], workers)
+        for k, name in enumerate(names):
+            center, boundary = (measured[key, k, 'center'],
+                                measured[key, k, 'boundary'])
+            ci_dj = S.percentile_ci(deltas[:, k, 0])
+            ci_dauroc = S.percentile_ci(deltas[:, k, 1])
+            set_verdicts[key, k] = S.set_verdict(ci_dj, ci_dauroc)
+            boot_rows.append(dict(
+                set=key, score=name, dj=center['j'] - boundary['j'],
+                dj_lo=ci_dj[0], dj_hi=ci_dj[1],
+                dauroc=100 * (center['auroc'] - boundary['auroc']),
+                dauroc_lo=100 * ci_dauroc[0], dauroc_hi=100 * ci_dauroc[1],
+                set_verdict=set_verdicts[key, k]))
+
+    verdict_rows = []
+    for k, name in enumerate(names):
+        row = dict(score=name)
+        row.update({key: set_verdicts[key, k] for key in SET_KEYS})
+        row['verdict'] = S.score_verdict(row['test'], row['cetran'])
+        verdict_rows.append(row)
+    headline = {verdict: sum(row['verdict'] == verdict
+                             for row in verdict_rows[2:])
+                for verdict in ('supports', 'contradicts', 'mixed')}
+    headline.update({row['score']: row['verdict'] for row in verdict_rows[:2]})
+
+    _write_table(osp.join(out_dir, 'metrics.tsv'), METRICS_COLUMNS,
+                 metric_rows)
+    _write_table(osp.join(out_dir, 'bootstrap.tsv'), BOOTSTRAP_COLUMNS,
+                 boot_rows)
+    _write_table(osp.join(out_dir, 'verdict.tsv'), VERDICT_COLUMNS,
+                 verdict_rows)
+    return dict(tau_index=tau_index, tau=tau, cuts=cuts,
+                verdicts=verdict_rows, headline=headline)

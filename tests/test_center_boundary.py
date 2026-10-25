@@ -2,8 +2,10 @@
 the center/boundary analysis: the alignment check of a logit dump with its PLY,
 the evaluation labels, the edge distance, the region and band of a point, and
 the 35 float64 scores; the list of the robust splits read from the sweep logs;
-and the pass over both dumps that adds every frame to the per-block histograms
-(list_frames, accumulate, save_hist and load_hist).
+the pass over both dumps that adds every frame to the per-block histograms
+(list_frames, accumulate, save_hist and load_hist); and the three tables that
+come out of those histograms (set_hists and summarise: metrics, bootstrap
+intervals and verdicts).
 
 Run from the repo root:
     /home/khoadv/miniconda3/envs/p3former/bin/python tests/test_center_boundary.py
@@ -11,13 +13,17 @@ or with pytest:
     /home/khoadv/miniconda3/envs/p3former/bin/python -m pytest -q tests/test_center_boundary.py
 """
 import contextlib
+import csv
 import glob
 import math
 import os
+import re
 import shutil
+import signal
 import sys
 import tempfile
 import zipfile
+from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 import pytest
@@ -371,6 +377,15 @@ def test_block_sums_equal_direct_histograms():
     msp = slice(offsets[0], offsets[1])
     assert acc['block_hist'][:, S.ID, S.BOUNDARY, msp].sum() == acc['frame_n_boundary_id'].sum() > 0
     assert acc['block_hist'][:, S.OOD, S.BOUNDARY, msp].sum() == acc['frame_n_boundary_ood'].sum() > 0
+    # where each block's histogram lands: block b holds the counts of the frames of block b. Two Test blocks of
+    # different sequences swapped would still pass every sum above, but the bootstrap resamples blocks within sequences.
+    def per_block(key):
+        return np.bincount(acc['frame_block'], weights=acc[key])
+    assert np.array_equal(acc['block_hist'][:, S.ID, :, msp].sum((1, 2)), per_block('frame_n_id'))
+    assert np.array_equal(acc['block_hist'][:, S.OOD, :, msp].sum((1, 2)), per_block('frame_n_ood'))
+    assert np.array_equal(acc['block_hist'][:, S.ID, S.BOUNDARY, msp].sum(1), per_block('frame_n_boundary_id'))
+    assert np.array_equal(acc['block_hist'][:, S.OOD, S.BOUNDARY, msp].sum(1), per_block('frame_n_boundary_ood'))
+    assert len({tuple(row) for row in np.stack([per_block('frame_n_ood'), per_block('frame_n_boundary_id')], 1)}) == 5   # blocks differ
     assert (acc['frame_n_points'] == 3000).all() and (acc['frame_n_ignored'] == 100).all()      # the fixture's frames
     for f in ds['frames'][::37]:                          # 20 building points per frame lie outside +-45 m, in x or y
         ply = read_dso_ply(f['ply'])
@@ -442,6 +457,15 @@ def test_alignment_failure_is_fatal():
         # --- beyond the brief: in-process too, and a dump that lost a frame ---
         with pytest.raises(CB.AlignmentError, match='Seq C/00000003'):
             CB.accumulate(frames, ds['splits'], workers=1, progress=None)
+        # any other error of a frame names the frame and its file, in the pool and in process (a damaged file's own message names neither)
+        with open(npz, 'rb') as fh:
+            whole = fh.read()
+        with open(npz, 'wb') as fh:
+            fh.write(whole[:len(whole) // 2])
+        for workers in (1, 2):
+            with pytest.raises(RuntimeError, match=r'^\(2026-01-01\) Seq C/00000003 \(.*r0_000003\.npz\): ') as error:
+                CB.accumulate(frames, ds['splits'], workers=workers, progress=None)
+            assert not isinstance(error.value, CB.AlignmentError)
         os.remove(sorted(glob.glob(os.path.join(tmp, 'dump', 'logits_test', '*.npz')))[-1])
         with pytest.raises(ValueError, match='logits_test'):
             CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'])
@@ -459,6 +483,25 @@ def test_alignment_failure_is_fatal():
     for message, kwargs in refused:
         with pytest.raises(ValueError, match=message):
             CB.accumulate(splits=splits, progress=None, **kwargs)
+
+    # a worker that dies (the kernel kills it for lack of memory, say) makes the parent raise at once, not wait for ever
+    def alarm(signum, stack):
+        raise TimeoutError('accumulate did not notice that a worker had died')
+    real_analyse_frame, old_handler = CB.analyse_frame, signal.signal(signal.SIGALRM, alarm)
+
+    def die_on_frame_5(frame, lut, masks):                       # the forked workers inherit the patched function
+        if frame['sample_id'] == '(2024-01-01) Seq A/00000005':
+            os.kill(os.getpid(), signal.SIGKILL)
+        return real_analyse_frame(frame, lut, masks)
+    CB.analyse_frame = die_on_frame_5
+    signal.alarm(60)                                             # a hang ends as a failure here, not as a stuck suite
+    try:
+        with pytest.raises(BrokenProcessPool):
+            CB.accumulate(frames, splits, workers=2, progress=None)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+        CB.analyse_frame = real_analyse_frame
     print('test_alignment_failure_is_fatal passed')
 
 
@@ -496,6 +539,262 @@ def test_hist_roundtrip():
     print('test_hist_roundtrip passed')
 
 
+def _read_table(path):
+    with open(path) as fh:
+        return list(csv.DictReader(fh, delimiter='\t'))
+
+
+# The points of one block in one region, as tenths of its size n = 10 * (2 + block): {bin: tenths} for the ID points and
+# for the OOD points, where bin is the offset from the first bin of the score. 'separated' has AUROC 1, 'tied' AUROC 0.5
+# and J 0, 'disjoint' AUROC 0.5 but a large J, and 'partial' AUROC 0.8.
+_SHAPES = {'separated': ({10: 10}, {20: 10}), 'tied': ({15: 10}, {15: 10}),
+           'disjoint': ({10: 5, 30: 5}, {20: 10}), 'partial': ({10: 10}, {10: 4, 20: 6})}
+
+
+def _planted(acc, shapes):
+    """acc with histograms that plant the truth: shapes[set][k] is the (center, boundary) pair of _SHAPES of score k.
+
+    The bands hold the same points: the center ones in the band 1-2 m and the boundary ones in the band 0-0.25 m.
+    """
+    offsets = S.score_axis(list(acc['score_names'][2:]))['offsets']
+    block_hist = np.zeros_like(acc['block_hist'])
+    for b, s in enumerate(acc['block_set']):
+        for k in range(len(offsets) - 1):
+            for region, shape in zip((S.CENTER, S.BOUNDARY), shapes[CB.SETS[s]][k]):
+                for label, counts in zip((S.ID, S.OOD), _SHAPES[shape]):
+                    for offset, tenths in counts.items():
+                        block_hist[b, label, region, offsets[k] + offset] = 10 * (2 + b) * tenths // 10
+    band_hist = np.zeros_like(acc['band_hist'])
+    for s in (0, 1):
+        total = block_hist[acc['block_set'] == s].sum(0, dtype=np.int64)
+        band_hist[s, :, 3], band_hist[s, :, 0] = total[:, S.CENTER], total[:, S.BOUNDARY]
+    return dict(acc, block_hist=block_hist, band_hist=band_hist)
+
+
+def _random_blocks(acc):
+    """An acc of 18 blocks in four sequences with random counts: Test has A (6 blocks) and B (4), Cetran C (5) and D (3).
+
+    The counts of every score sit in the bins 10-21 from its first bin: many ID points at the low scores, fewer OOD
+    points at the high ones, and the boundary more mixed than the center. The bands are left empty.
+    """
+    offsets = S.score_axis(list(acc['score_names'][2:]))['offsets']
+    rng, ramp = np.random.RandomState(7), np.linspace(0, 1, 12)
+    rates = {(S.ID, S.CENTER): 60 * (1 - ramp) + 2, (S.OOD, S.CENTER): 8 * ramp + 1,
+             (S.ID, S.BOUNDARY): 12 * (1 - ramp) + 2, (S.OOD, S.BOUNDARY): 6 * ramp + 3}
+    block_hist = np.zeros((18,) + acc['block_hist'].shape[1:], np.int32)
+    for k in range(len(offsets) - 1):
+        for (label, region), rate in rates.items():
+            block_hist[:, label, region, offsets[k] + 10:offsets[k] + 22] = rng.poisson(rate, (18, 12))
+    return dict(acc, block_hist=block_hist, band_hist=np.zeros_like(acc['band_hist']),
+                block_set=np.array([0] * 10 + [1] * 8, np.int8),
+                block_sequence=np.array(['A'] * 6 + ['B'] * 4 + ['C'] * 5 + ['D'] * 3))
+
+
+def test_summarise_tables():
+    ds = fx.accumulated_dataset()
+    acc, splits = ds['acc'], ds['splits']
+    names = ['flat-msp', 'flat-energy'] + [s['name'] for s in splits]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = CB.summarise(acc, splits, tmp, n_resamples=50)
+        rows = list(csv.DictReader(open(os.path.join(tmp, 'metrics.tsv')), delimiter='\t'))
+        assert len(rows) == 3 * len(names) * 8
+        by = {(r['set'], r['score'], r['subset']): r for r in rows}
+        for key in CB.SET_KEYS:
+            for name in names:
+                a, c, b = (by[(key, name, x)] for x in ('all', 'center', 'boundary'))
+                assert int(a['n_ood']) == int(c['n_ood']) + int(b['n_ood'])
+                assert int(a['n_id']) == sum(int(by[(key, name, x)]['n_id']) for x in CB.BAND_NAMES)
+                assert float(c['j']) >= 0 and float(b['j']) >= 0
+        h = CB.set_hists(acc)['test']['region'].sum(1)
+        sl = slice(0, S.score_axis(names[2:])['offsets'][1])        # flat-msp
+        assert abs(float(by[('test', 'flat-msp', 'all')]['auroc'])
+                   - 100 * S.ood_metrics(h[S.ID, sl], h[S.OOD, sl])['auroc']) < 1e-3
+        j = out['tau_index']['test'][0]
+        assert abs(float(by[('test', 'flat-msp', 'all')]['fpr95'])
+                   - 100 * h[S.ID, sl][j:].sum() / h[S.ID, sl].sum()) < 1e-3
+        verdict = list(csv.DictReader(open(os.path.join(tmp, 'verdict.tsv')), delimiter='\t'))
+        assert [r['score'] for r in verdict] == names
+        assert {r['verdict'] for r in verdict} <= {'supports', 'contradicts', 'mixed'}
+        assert sum(out['headline'][k] for k in ('supports', 'contradicts', 'mixed')) == len(splits)
+        boot = list(csv.DictReader(open(os.path.join(tmp, 'bootstrap.tsv')), delimiter='\t'))
+        assert len(boot) == 3 * len(names)
+        assert all(float(r['dauroc_lo']) <= float(r['dauroc_hi']) for r in boot)
+
+        # --- beyond the brief: the files, then every number recomputed from the raw histograms, then a planted truth ---
+        for table, header in (('metrics.tsv', 'set\tscore\tsubset\tn_id\tn_ood\tauroc\tap\tfpr95\tkl_id_ood\tkl_ood_id\tj'),
+                              ('bootstrap.tsv', 'set\tscore\tdj\tdj_lo\tdj_hi\tdauroc\tdauroc_lo\tdauroc_hi\tset_verdict'),
+                              ('verdict.tsv', 'score\ttest\tcetran\ttest_cetran\tverdict')):
+            with open(os.path.join(tmp, table)) as fh:
+                assert fh.readline() == header + '\n'
+        assert sorted(os.listdir(tmp)) == ['bootstrap.tsv', 'metrics.tsv', 'verdict.tsv']      # no temporary file is left
+        assert CB.SET_KEYS == ('test', 'cetran', 'test_cetran')
+        assert CB.SUBSETS == ('all', 'center', 'boundary', '0-0.25', '0.25-0.5', '0.5-1', '1-2', '2+')
+        assert [(r['set'], r['score'], r['subset']) for r in rows] == [(k, n, s) for k in CB.SET_KEYS for n in names for s in CB.SUBSETS]
+        for r in rows:                                          # percent with 4 decimals, nats with 6
+            assert all(re.fullmatch(r'\d{1,3}\.\d{4}', r[c]) for c in ('auroc', 'ap', 'fpr95')), r
+            assert all(re.fullmatch(r'-?\d+\.\d{6}', r[c]) for c in ('kl_id_ood', 'kl_ood_id', 'j')), r
+
+        # the sets and the subsets, from the arrays of the blocks (0-2 are Test's, 3-4 Cetran's) and of the bands
+        axis, blocks_of, sets_of = S.score_axis(names[2:]), {'test': [0, 1, 2], 'cetran': [3, 4], 'test_cetran': [0, 1, 2, 3, 4]}, \
+            {'test': [0], 'cetran': [1], 'test_cetran': [0, 1]}
+        assert acc['block_set'].tolist() == [0, 0, 0, 1, 1]
+        hists = CB.set_hists(acc)
+        for key in CB.SET_KEYS:
+            region = acc['block_hist'][blocks_of[key]].sum(0, dtype=np.int64)                  # [label, region, bin]
+            band = acc['band_hist'][sets_of[key]].sum(0)                                      # [label, band, bin]
+            assert hists[key]['region'].dtype == hists[key]['band'].dtype == np.int64
+            assert np.array_equal(hists[key]['region'], region) and np.array_equal(hists[key]['band'], band)
+            assert np.array_equal(region.sum(1), band.sum(1))                                 # two views of the same points
+            assert np.array_equal(region[:, S.BOUNDARY], band[:, :2].sum(1))                  # boundary: d < 0.5 m, two bands
+            assert np.array_equal(region[:, S.CENTER], band[:, 2:].sum(1))
+            assert out['tau_index'][key].dtype == np.int64 and out['tau'][key].dtype == np.float64
+            assert out['tau_index'][key].shape == out['tau'][key].shape == (len(names),) and len(out['cuts'][key]) == len(names)
+            for k, name in enumerate(names):
+                bins = slice(axis['offsets'][k], axis['offsets'][k + 1])
+                pooled = region[:, :, bins].sum(1)                                            # regions pooled: all points
+                cut = S.coarse_cuts(pooled[S.ID], pooled[S.OOD])
+                subsets = {'all': pooled, 'center': region[:, S.CENTER, bins], 'boundary': region[:, S.BOUNDARY, bins]}
+                subsets.update({b: band[:, i, bins] for i, b in enumerate(CB.BAND_NAMES)})
+                for subset, h in subsets.items():
+                    m, r = S.measures(h[S.ID], h[S.OOD], cut), by[key, name, subset]          # the cuts of the pooled points
+                    assert (int(r['n_id']), int(r['n_ood'])) == (m['n_id'], m['n_ood'])
+                    for column in ('auroc', 'ap', 'fpr95'):
+                        assert float(r[column]) == pytest.approx(100 * m[column], abs=6e-5), (key, name, subset, column)
+                    for column in ('kl_id_ood', 'kl_ood_id', 'j'):
+                        assert float(r[column]) == pytest.approx(m[column], abs=6e-7), (key, name, subset, column)
+                # tau95 of this score, in score order: flat-msp, flat-energy, then the splits
+                index = out['tau_index'][key][k]
+                assert np.array_equal(out['cuts'][key][k], cut) and index == S.tau95_index(pooled[S.OOD])
+                assert out['tau'][key][k] == S.fine_edges(axis['kinds'][k])[index]
+                assert pooled[S.OOD][index:].sum() / pooled[S.OOD].sum() >= 0.95 > pooled[S.OOD][index + 1:].sum() / pooled[S.OOD].sum()
+                assert float(by[key, name, 'all']['fpr95']) == pytest.approx(100 * pooled[S.ID][index:].sum() / pooled[S.ID].sum(), abs=6e-5)
+        for part in ('region', 'band'):
+            assert np.array_equal(hists['test_cetran'][part], hists['test'][part] + hists['cetran'][part])
+
+        # the differences and their intervals: the estimate from the whole set, the interval from the resamples of its blocks
+        boots, sequences = {(r['set'], r['score']): r for r in boot}, ['A', 'A', 'B', 'C', 'D']       # the sequences of the blocks
+        for key in CB.SET_KEYS:
+            weights = S.bootstrap_weights([sequences[b] for b in blocks_of[key]], 50, 0)
+            deltas = S.bootstrap_deltas(acc['block_hist'][blocks_of[key]], weights, axis, out['cuts'][key])
+            for k, name in enumerate(names):
+                r, c, b = boots[key, name], by[key, name, 'center'], by[key, name, 'boundary']
+                assert float(r['dj']) == pytest.approx(float(c['j']) - float(b['j']), abs=2e-6)
+                assert float(r['dauroc']) == pytest.approx(float(c['auroc']) - float(b['auroc']), abs=2e-4)   # percentage points
+                ci_j, ci_a = S.percentile_ci(deltas[:, k, 0]), S.percentile_ci(deltas[:, k, 1])
+                assert (float(r['dj_lo']), float(r['dj_hi'])) == pytest.approx(ci_j, abs=2e-6)
+                assert (float(r['dauroc_lo']), float(r['dauroc_hi'])) == pytest.approx((100 * ci_a[0], 100 * ci_a[1]), abs=2e-4)
+                assert r['set_verdict'] == S.set_verdict(ci_j, ci_a)
+
+        # the verdicts: Test and Cetran vote, Test + Cetran only shows; the headline counts the splits, not the flat scores
+        assert [(r['score'], r['test'], r['cetran'], r['test_cetran']) for r in verdict] == [
+            (n, boots['test', n]['set_verdict'], boots['cetran', n]['set_verdict'], boots['test_cetran', n]['set_verdict']) for n in names]
+        assert all(r['verdict'] == S.score_verdict(r['test'], r['cetran']) for r in verdict)
+        assert out['verdicts'] == verdict
+        counts = {v: sum(r['verdict'] == v for r in verdict[2:]) for v in ('supports', 'contradicts', 'mixed')}
+        assert counts == dict(supports=2, contradicts=1, mixed=0)                              # s9.10 has the boundary better
+        assert out['headline'] == dict(counts, **{'flat-msp': verdict[0]['verdict'], 'flat-energy': verdict[1]['verdict']})
+
+        # the same files with the resamples shared among two processes
+        with tempfile.TemporaryDirectory() as shared:
+            shared_out = CB.summarise(acc, splits, shared, n_resamples=50, workers=2)
+            for table in ('metrics.tsv', 'bootstrap.tsv', 'verdict.tsv'):
+                with open(os.path.join(tmp, table), 'rb') as f1, open(os.path.join(shared, table), 'rb') as f2:
+                    assert f1.read() == f2.read(), table
+            assert shared_out['headline'] == out['headline'] and shared_out['verdicts'] == out['verdicts']
+
+        # input that cannot give a table is refused, and nothing is written
+        bare = dict(acc, block_hist=acc['block_hist'].copy(), band_hist=acc['band_hist'].copy())
+        bare['block_hist'][3:, S.OOD], bare['band_hist'][1, S.OOD] = 0, 0                       # Cetran without OOD points
+        with tempfile.TemporaryDirectory() as empty:
+            for message, kwargs in (('set cetran has .* 0 OOD', dict(acc=bare, splits=splits)),
+                                    ('scores', dict(acc=acc, splits=splits[:2])),                  # made for other splits
+                                    ('n_resamples', dict(acc=acc, splits=splits, n_resamples=0)),
+                                    ('workers', dict(acc=acc, splits=splits, workers=0))):
+                with pytest.raises(ValueError, match=message):
+                    CB.summarise(**{'n_resamples': 5, 'out_dir': empty, **kwargs})
+            assert os.listdir(empty) == []
+        real_set_hists, CB.set_hists = CB.set_hists, lambda acc: 1 / 0
+        try:                                                    # a folder that is not there is found before anything is computed
+            with pytest.raises(FileNotFoundError):
+                CB.summarise(acc, splits, os.path.join(tmp, 'nowhere'), n_resamples=5)
+        finally:
+            CB.set_hists = real_set_hists
+
+    # a planted truth: the shapes of each score at the center and at the boundary, and what each should give
+    expected = {  # kind: (center shape, boundary shape, dAUROC in pp, sign of dJ, set verdict)
+        'center': ('separated', 'tied', 50, 1, 'center'),
+        'boundary': ('tied', 'separated', -50, -1, 'boundary'),
+        'same': ('tied', 'tied', 0, 0, 'unclear'),
+        'j_only': ('disjoint', 'tied', 0, 1, 'unclear'),            # more J at the center, the same AUROC
+        'auroc_only': ('partial', 'disjoint', 30, -1, 'unclear')}   # a higher AUROC at the center, less J
+    kinds = {'test': ['center', 'boundary', 'j_only', 'center', 'center'],
+             'cetran': ['center', 'center', 'auroc_only', 'center', 'same']}
+    with tempfile.TemporaryDirectory() as tmp:
+        out = CB.summarise(_planted(acc, {s: [expected[kind][:2] for kind in kinds[s]] for s in kinds}), splits, tmp, n_resamples=50)
+        planted = {(r['set'], r['score'], r['subset']): r for r in _read_table(os.path.join(tmp, 'metrics.tsv'))}
+        planted_boot = {(r['set'], r['score']): r for r in _read_table(os.path.join(tmp, 'bootstrap.tsv'))}
+        auroc = {'separated': 100, 'tied': 50, 'disjoint': 50, 'partial': 80}
+        for key in ('test', 'cetran'):
+            for k, name in enumerate(names):
+                center_shape, boundary_shape, d_auroc, d_j, set_verdict = expected[kinds[key][k]]
+                r = planted_boot[key, name]
+                assert float(planted[key, name, 'center']['auroc']) == pytest.approx(auroc[center_shape])
+                assert float(planted[key, name, 'boundary']['auroc']) == pytest.approx(auroc[boundary_shape])
+                assert [float(r[c]) for c in ('dauroc', 'dauroc_lo', 'dauroc_hi')] == pytest.approx([d_auroc] * 3)
+                assert [np.sign(float(r[c])) for c in ('dj', 'dj_lo', 'dj_hi')] == [d_j] * 3
+                assert r['set_verdict'] == set_verdict
+                # the bands hold the same points: the center ones in 1-2 m, the boundary ones in 0-0.25 m, the rest are empty
+                for band, region in (('1-2', 'center'), ('0-0.25', 'boundary')):
+                    assert {c: planted[key, name, band][c] for c in ('n_id', 'n_ood', 'auroc', 'j')} == \
+                        {c: planted[key, name, region][c] for c in ('n_id', 'n_ood', 'auroc', 'j')}
+                for band in ('0.25-0.5', '0.5-1', '2+'):
+                    assert [planted[key, name, band][c] for c in ('n_id', 'n_ood', 'auroc', 'ap', 'j')] == ['0', '0', 'nan', 'nan', 'nan']
+        # the verdicts: Test and Cetran must both say center (supports) or both boundary (contradicts)
+        assert [(r['test'], r['cetran'], r['verdict']) for r in out['verdicts']] == [
+            ('center', 'center', 'supports'), ('boundary', 'center', 'mixed'), ('unclear', 'unclear', 'mixed'),
+            ('center', 'center', 'supports'), ('center', 'unclear', 'mixed')]
+        assert planted_boot['test_cetran', 's9.10']['set_verdict'] == 'center'             # it would have voted for supports
+        assert out['verdicts'][4]['test_cetran'] == 'center'
+        assert out['headline'] == {'supports': 1, 'contradicts': 0, 'mixed': 2, 'flat-msp': 'supports', 'flat-energy': 'mixed'}
+
+    # random counts in 18 blocks: the seed, the number of resamples and the blocks of each sequence are honoured
+    rich = _random_blocks(acc)
+    blocks_of, sequences = {'test': range(10), 'cetran': range(10, 18), 'test_cetran': range(18)}, rich['block_sequence']
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as shared, tempfile.TemporaryDirectory() as other:
+        out = CB.summarise(rich, splits, tmp, n_resamples=60, seed=3)
+        CB.summarise(rich, splits, shared, n_resamples=60, seed=3, workers=3)             # 20 resamples in each process
+        CB.summarise(rich, splits, other, n_resamples=60, seed=4)
+        with open(os.path.join(tmp, 'bootstrap.tsv'), 'rb') as f1, open(os.path.join(shared, 'bootstrap.tsv'), 'rb') as f2, \
+                open(os.path.join(other, 'bootstrap.tsv'), 'rb') as f3:
+            text1, text2, text3 = f1.read(), f2.read(), f3.read()
+        assert text1 == text2 and text1 != text3
+        boots = {(r['set'], r['score']): r for r in _read_table(os.path.join(tmp, 'bootstrap.tsv'))}
+        axis = S.score_axis(names[2:])
+        for key, blocks in blocks_of.items():
+            deltas = S.bootstrap_deltas(rich['block_hist'][list(blocks)], S.bootstrap_weights([sequences[b] for b in blocks], 60, 3),
+                                        axis, out['cuts'][key])
+            assert deltas.shape == (60, len(names), 2)
+            for k, name in enumerate(names):
+                r, ci_j, ci_a = boots[key, name], S.percentile_ci(deltas[:, k, 0]), S.percentile_ci(deltas[:, k, 1])
+                assert (float(r['dj_lo']), float(r['dj_hi'])) == pytest.approx(ci_j, abs=2e-6) and ci_j[0] < ci_j[1]
+                assert (float(r['dauroc_lo']), float(r['dauroc_hi'])) == pytest.approx((100 * ci_a[0], 100 * ci_a[1]), abs=2e-4)
+                assert r['set_verdict'] == S.set_verdict(ci_j, ci_a)
+
+    # a resample that leaves a subset without OOD points has no AUROC: the interval is nan and the verdict unclear
+    holey = dict(acc, block_hist=acc['block_hist'].copy())
+    holey['block_hist'][1:3, S.OOD, S.BOUNDARY] = 0               # Test: only its first block has OOD boundary points
+    with tempfile.TemporaryDirectory() as tmp:
+        out = CB.summarise(holey, splits, tmp, n_resamples=50)
+        for r in _read_table(os.path.join(tmp, 'bootstrap.tsv')):
+            if r['set'] == 'test':
+                assert [r[c] for c in ('dj_lo', 'dj_hi', 'dauroc_lo', 'dauroc_hi')] == ['nan'] * 4 and r['set_verdict'] == 'unclear'
+                assert np.isfinite([float(r['dj']), float(r['dauroc'])]).all()                # the estimate does not need resamples
+            else:                                                 # Cetran's blocks are all there; so are the other sets' intervals
+                assert np.isfinite([float(r[c]) for c in ('dj', 'dj_lo', 'dj_hi', 'dauroc', 'dauroc_lo', 'dauroc_hi')]).all()
+        assert {r['verdict'] for r in out['verdicts']} == {'mixed'} and out['headline']['mixed'] == len(splits)
+    print('test_summarise_tables passed')
+
+
 if __name__ == '__main__':
     test_excluded_analyses_not_used()
     test_slug_and_label_lut()
@@ -509,4 +808,5 @@ if __name__ == '__main__':
     test_block_sums_equal_direct_histograms()
     test_alignment_failure_is_fatal()
     test_hist_roundtrip()
+    test_summarise_tables()
     print('ALL TESTS PASSED')
