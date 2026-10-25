@@ -73,6 +73,24 @@ The results come from the histograms alone:
   ``verdict.tsv`` holds the verdict on each score. It also returns the tau95
   thresholds and the coarse bins that the later steps use.
 
+The sample frames come last. They are chosen from the labels alone, before any
+score is looked at, and each gets a sidecar once ``summarise`` has fixed the
+thresholds:
+
+* ``frame_table`` lists the frames of an accumulated result with their OOD
+  counts, and ``select_samples`` picks from that table: in each sequence the
+  frame with the most OOD points and the median frame, then the preview
+  frames;
+* ``largest_ood_object`` and ``closeup_window`` find the object that a
+  sample's close-up views are centred on, and the window around it;
+* ``outcome_codes`` says which points a prediction view got right or wrong
+  (true or false positive or negative), ``prediction_views`` and
+  ``view_names`` name the views, and ``sidecar_name`` names a sample's file;
+* ``write_sidecars`` writes ``samples/<rank>_<sequence>_<frame>.npz`` for
+  every sample: the points, labels, distances, regions, scores and the outcome
+  of every prediction view, which the PLY files and the website draw from. It
+  takes each frame's arrays from ``analyse_frame``.
+
 The tool runs many worker processes, so each keeps its math libraries to one
 thread. The settings below come before numpy is imported.
 """
@@ -87,7 +105,7 @@ import sys  # noqa: E402
 import time  # noqa: E402
 from concurrent.futures import ProcessPoolExecutor, as_completed  # noqa: E402
 from typing import Callable, Dict, Iterator, List, Mapping  # noqa: E402
-from typing import Optional, Tuple  # noqa: E402
+from typing import Optional, Sequence, Tuple  # noqa: E402
 
 _REPO_ROOT = osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__))))
 sys.path.insert(0, osp.dirname(osp.abspath(__file__)))
@@ -96,6 +114,8 @@ sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np  # noqa: E402
 from mmengine.config import Config  # noqa: E402
+from scipy.sparse import coo_matrix  # noqa: E402
+from scipy.sparse.csgraph import connected_components  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
 import center_boundary_stats as S  # noqa: E402
 import summarize_hierarchy_ablation as sha  # noqa: E402
@@ -160,12 +180,39 @@ _TABLE_FORMATS = dict(
     j='%.6f', dj='%.6f', dj_lo='%.6f', dj_hi='%.6f', dauroc='%.4f',
     dauroc_lo='%.4f', dauroc_hi='%.4f')
 
+# The sample frames are chosen from the labels alone. Each sequence gives its
+# frame with the most OOD points and its median frame among those with at
+# least MEDIAN_MIN_OOD, and the two frames of the 2026-10-23 preview are added.
+PREVIEW_FRAMES = ('(2024-04-29) One-North Route 2 Day/00000570',
+                  '(2026-02-04) Cetran Run AM/00001441')
+MEDIAN_MIN_OOD = 1000
+# A sample's close-up window is centred on its largest OOD object, the OOD
+# points that chain together at less than OBJECT_RADIUS metres. Its half-size
+# is at least MIN_HALF, and HALF_PAD more than half the object's horizontal
+# extent.
+OBJECT_RADIUS = 0.6
+MIN_HALF = 8.0
+HALF_PAD = 2.0
+# A sidecar stores g and u as log10 of at least this, so a score of exactly 0
+# stays finite.
+LOG_FLOOR = 1e-300
+# What a prediction view says about a point: ignored points are not scored, and
+# a scored point is a true or false positive or negative.
+IGNORED, TN, TP, FP, FN = 0, 1, 2, 3, 4
+COLOURS = {'id': '#2CA02C', 'ood': '#1A5FD0', 'ignored': '#BDBDBD',
+           'id_boundary': '#FF8C00', 'ood_boundary': '#D61AD6',
+           'fp': '#E41A1C', 'fn': '#E6AB02'}
+
 _CHUNK = 65536  # points per chunk in frame_scores
 _INT32_LIMIT = 2 ** 31  # block_hist is int32: a count must stay below this
 
 
 class AlignmentError(ValueError):
     """A logit dump does not line up with its PLY."""
+
+
+class SampleError(ValueError):
+    """A sample frame cannot give a sidecar: it does not fit its row."""
 
 
 # ------------------------------------------------------------------ labels
@@ -1164,3 +1211,346 @@ def summarise(acc: Dict, splits: List[Dict], out_dir: str,
                  verdict_rows)
     return dict(tau_index=tau_index, tau=tau, cuts=cuts,
                 verdicts=verdict_rows, headline=headline)
+
+
+# ----------------------------------------------------------------- samples
+def prediction_views(split_names: Sequence[str]) -> List[str]:
+    """The prediction views: flat MSP, then one view per split, in order.
+
+    They are the rows of a sidecar's ``outcome`` and ``tau95``.
+    """
+    return ['flat-msp', *split_names]
+
+
+def view_names(split_names: Sequence[str]) -> List[str]:
+    """The names of all the views of a frame, in the order of its PLY files.
+
+    ``000_gt``, ``001_region``, ``002_flat-msp``, then ``003_<split>`` for the
+    first split and so on. The number comes first, so that the viewer steps
+    through the views in this order.
+    """
+    names = ['gt', 'region'] + prediction_views(split_names)
+    return [f'{number:03d}_{name}' for number, name in enumerate(names)]
+
+
+def frame_table(acc: Dict) -> List[Dict]:
+    """One row per frame of an accumulated result, in info-pkl order.
+
+    ``acc`` is the result of ``accumulate`` or ``load_hist``, so Test comes
+    first. A row has ``set`` (``'test'`` or ``'cetran'``), ``sequence`` and
+    ``frame_id`` (the two halves of ``sample_id`` around its last ``/``),
+    ``sample_id`` and ``n_ood``, the frame's number of OOD points. These are
+    labels only: no score is involved, which is what lets ``select_samples``
+    pick the frames before any score is looked at.
+    """
+    rows = []
+    for set_index, sample_id, n_ood in zip(
+            acc['frame_set'], acc['frame_sample_id'], acc['frame_n_ood']):
+        sample_id = str(sample_id)
+        sequence, frame_id = sample_id.rsplit('/', 1)
+        rows.append(dict(set=SETS[int(set_index)], sequence=sequence,
+                         frame_id=frame_id, sample_id=sample_id,
+                         n_ood=int(n_ood)))
+    return rows
+
+
+def _sequence_picks(frames: List[Dict],
+                    previews: Sequence[str]) -> List[Tuple[Dict, str]]:
+    """The picks of one sequence, ``(row, pick)``, from its rows."""
+    most = min(frames, key=lambda row: (-row['n_ood'], row['frame_id']))
+    picks = [(most, 'most')] if most['n_ood'] > 0 else []
+    eligible = sorted(row['n_ood'] for row in frames
+                      if row['n_ood'] >= MEDIAN_MIN_OOD)
+    if eligible:
+        middle = eligible[(len(eligible) - 1) // 2]
+        median = min((row for row in frames if row['n_ood'] == middle),
+                     key=lambda row: row['frame_id'])
+        if median['sample_id'] != most['sample_id']:
+            picks.append((median, 'median'))
+    taken = {row['sample_id'] for row, _ in picks}
+    for sample_id in previews:
+        for row in frames:
+            if row['sample_id'] == sample_id and sample_id not in taken:
+                picks.append((row, 'preview'))
+                taken.add(sample_id)
+    return picks
+
+
+def select_samples(rows: Sequence[Dict],
+                   previews: Sequence[str] = PREVIEW_FRAMES) -> List[Dict]:
+    """The sample frames: two per sequence, and the preview frames.
+
+    ``rows`` is a ``frame_table``. Sets run in the order of ``SETS`` and the
+    sequences of a set in order of first appearance. A sequence gives, in this
+    order:
+
+    * ``'most'``: the frame with the most OOD points, a tie going to the lower
+      frame id. A sequence with no OOD point gives no pick;
+    * ``'median'``: among the frames with at least ``MEDIAN_MIN_OOD`` OOD
+      points, sort the counts and take the one at index ``(n - 1) // 2``, the
+      lower median. The frame is the one with the lowest frame id among those
+      with that count, and it is skipped when it is the ``'most'`` frame;
+    * ``'preview'``: each of ``previews`` (sample ids) that is a frame of the
+      sequence and is not picked yet.
+
+    Returns the picked rows in that order, each a copy of its row with ``rank``
+    (1-based) and ``pick`` added. A ``set`` that is not in ``SETS`` raises
+    ``ValueError``, since its frames would be dropped without a word.
+    """
+    unknown = sorted({row['set'] for row in rows} - set(SETS))
+    if unknown:
+        raise ValueError(
+            f'unknown sets {unknown} in the rows, expected {list(SETS)}')
+    picks = []
+    for set_key in SETS:
+        sequences = {}  # sequence -> its rows, in order of first appearance
+        for row in rows:
+            if row['set'] == set_key:
+                sequences.setdefault(row['sequence'], []).append(row)
+        for frames in sequences.values():
+            for row, pick in _sequence_picks(frames, previews):
+                picks.append(dict(row, rank=len(picks) + 1, pick=pick))
+    return picks
+
+
+def largest_ood_object(xyz: np.ndarray,
+                       radius: float = OBJECT_RADIUS) -> np.ndarray:
+    """The indices of the points of the largest object among ``xyz`` [N, 3].
+
+    OOD points carry one dummy instance id per class per frame, so objects are
+    told apart by distance: two points are joined when they are at most
+    ``radius`` metres apart in 3D, and an object is a connected component of
+    that graph. Of two objects with as many points, the one with the lower
+    component label wins, which is the one that holds the earlier point.
+    No points raises ``ValueError``.
+    """
+    n = len(xyz)
+    if n == 0:
+        raise ValueError('no points to group into objects')
+    pairs = cKDTree(xyz).query_pairs(radius, output_type='ndarray')
+    graph = coo_matrix((np.ones(len(pairs), dtype=np.int8),
+                        (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    n_objects, component = connected_components(graph, directed=False)
+    sizes = np.bincount(component, minlength=n_objects)
+    # argmax gives the first of equal sizes, the lowest label
+    return np.flatnonzero(component == np.argmax(sizes))
+
+
+def closeup_window(obj_xyz: np.ndarray) -> Tuple[float, float, float]:
+    """The close-up window of an object, ``(cx, cy, h)`` in metres.
+
+    The centre is the midpoint of the object's x range and of its y range. The
+    window is the square of side 2 h around it, with h the larger of
+    ``MIN_HALF`` and half the object's horizontal extent (the larger of its two
+    ranges) plus ``HALF_PAD``.
+    """
+    x, y = (np.asarray(obj_xyz, dtype=np.float64)[:, i] for i in (0, 1))
+    extent = max(x.max() - x.min(), y.max() - y.min())
+    return (float((x.min() + x.max()) / 2), float((y.min() + y.max()) / 2),
+            float(max(MIN_HALF, extent / 2 + HALF_PAD)))
+
+
+def outcome_codes(valid: np.ndarray, ood: np.ndarray,
+                  predicted: np.ndarray) -> np.ndarray:
+    """What a prediction view says about every point, uint8.
+
+    ``valid`` marks the points that count in a metric, ``ood`` the OOD ones and
+    ``predicted`` the points that the view calls OOD. An ignored point is
+    ``IGNORED`` whatever the view says. A valid OOD point is ``TP`` when
+    predicted OOD and ``FN`` otherwise, and a valid ID point is ``FP`` when
+    predicted OOD and ``TN`` otherwise.
+    """
+    code = np.where(ood,
+                    np.where(predicted, np.uint8(TP), np.uint8(FN)),
+                    np.where(predicted, np.uint8(FP), np.uint8(TN)))
+    code = np.where(valid, code, np.uint8(IGNORED))
+    return code.astype(np.uint8, copy=False)
+
+
+def sidecar_name(sample: Dict) -> str:
+    """The file stem of a sample's sidecar: ``<rank:02d>_<sequence>_<frame>``.
+
+    ``sample`` is an item of ``select_samples``. The sequence goes through
+    ``slug``, so the name is a safe folder and file name.
+    """
+    sequence = slug(sample['sequence'])
+    return f"{sample['rank']:02d}_{sequence}_{sample['frame_id']}"
+
+
+def _save_sidecar(path: str, arrays: Dict[str, object]) -> None:
+    """Write a sidecar as a compressed npz, under a temporary name first."""
+    temporary = path + '.tmp'
+    with open(temporary, 'wb') as fh:
+        np.savez_compressed(fh, **arrays)
+    os.replace(temporary, path)
+
+
+def _sidecar_arrays(sample: Dict, frame: Dict, lut: np.ndarray,
+                    masks: np.ndarray, axis: Dict[str, object],
+                    tau: np.ndarray) -> Dict[str, object]:
+    """The contents of the sidecar of one sample (see ``write_sidecars``).
+
+    ``tau`` is ``tau_index`` of the frame's set, in score order. The frame's
+    arrays come from ``analyse_frame``, which reads the files again and checks
+    them. A frame whose number of OOD points is not the sample's ``n_ood``, or
+    that has none, raises ``SampleError``.
+    """
+    data = analyse_frame(frame, lut, masks)
+    labels, kinds = data['labels'], axis['kinds']
+    ood = labels == OOD_LABEL
+    n_ood = int(np.count_nonzero(ood))
+    if n_ood != sample['n_ood']:
+        raise SampleError(
+            f"{frame['sample_id']}: the frame has {n_ood} OOD points but the "
+            f"sample says n_ood = {sample['n_ood']}; the sample comes from "
+            'another run')
+    if n_ood == 0:
+        raise SampleError(
+            f"{frame['sample_id']}: the frame has no OOD point, so there is "
+            'no object to centre the close-up window on')
+    ood_xyz = data['xyz'][ood]
+    window = closeup_window(ood_xyz[largest_ood_object(ood_xyz)])
+
+    # g and u are stored as log10, Energy as it is
+    scores = np.empty(data['scores'].shape, dtype=np.float32)
+    for k, kind in enumerate(kinds):
+        scores[k] = (data['scores'][k] if kind == 'energy' else
+                     np.log10(np.maximum(data['scores'][k], LOG_FLOOR)))
+    # View 0 (flat MSP) reads score 0 and the view of split k reads score
+    # 2 + k, because flat Energy, score 1, has no view. Each is cut at tau95
+    # of its own score, and the bin of a point is compared, not its value,
+    # as the histograms count it.
+    view_scores = [0] + list(range(2, len(kinds)))
+    outcome = np.empty((len(view_scores), len(labels)), dtype=np.uint8)
+    tau95 = np.empty(len(view_scores), dtype=np.float64)
+    for view, k in enumerate(view_scores):
+        edges = S.fine_edges(kinds[k])
+        predicted = S.bin_index(data['scores'][k], edges) >= tau[k]
+        outcome[view] = outcome_codes(data['valid'], ood, predicted)
+        tau95[view] = edges[tau[k]]
+    return dict(
+        xyz=np.ascontiguousarray(data['xyz'], dtype=np.float32),
+        label=labels, d=data['d'], region=data['region'],
+        outcome=outcome, scores=scores,
+        score_names=np.array(axis['names']),
+        view_names=np.array(prediction_views(axis['names'][2:])),
+        tau95=tau95, window=np.array(window, dtype=np.float64),
+        rank=np.int64(sample['rank']), set=sample['set'],
+        sequence=sample['sequence'], frame_id=sample['frame_id'],
+        sample_id=sample['sample_id'], pick=sample['pick'],
+        lidar_path=frame['ply'])
+
+
+def _sidecar_task(task: Tuple[Dict, Dict, np.ndarray, str]) -> str:
+    """Write one sidecar: the work of one pool task. Returns its path.
+
+    An ``AlignmentError`` or a ``SampleError`` passes unchanged: its message
+    names the frame. Any other error becomes a ``RuntimeError`` that starts
+    with the frame's sample id and dump file, as in ``_run_block``.
+    """
+    sample, frame, tau, path = task
+    try:
+        _save_sidecar(path, _sidecar_arrays(
+            sample, frame, _WORKER['lut'], _WORKER['masks'], _WORKER['axis'],
+            tau))
+    except (AlignmentError, SampleError):
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"{frame['sample_id']} ({frame['npz']}): {exc!r}") from exc
+    return path
+
+
+def write_sidecars(samples: Sequence[Dict], frames: Sequence[Dict],
+                   splits: List[Dict], tau_index: Mapping[str, np.ndarray],
+                   out_dir: str, workers: int = 1) -> List[str]:
+    """Write ``samples/<sidecar_name>.npz`` in ``out_dir`` for every sample.
+
+    ``samples`` is the result of ``select_samples``, ``frames`` that of
+    ``list_frames``, ``splits`` the list the histograms were made for, and
+    ``tau_index`` the one of ``summarise``: for each set an int64 array of
+    2 + S entries in score order, each the index of tau95 among the fine edges
+    of its own score. ``out_dir`` must exist. Returns the paths in the order of
+    ``samples``.
+
+    The frame of each sample is read again, with the PLY and the alignment
+    check, by ``analyse_frame``, so that nothing but the sidecars is kept from
+    the pass over the dumps. A sidecar is an npz, written under a temporary
+    name and moved into place, with
+
+    * ``xyz`` (float32 [N, 3]), ``label`` (uint8, the evaluation label: 0-23
+      ID, 24 OOD, 25 ignored), ``d`` (float32, the edge distance) and
+      ``region`` (uint8, 0 center and 1 boundary);
+    * ``outcome``, uint8 [1 + S, N]: one row per prediction view, in the
+      order of ``prediction_views``, holding ``IGNORED``, ``TN``, ``TP``,
+      ``FP`` or ``FN``. A point is predicted OOD when its score falls in a
+      fine bin at or above the view's tau95 bin, the threshold of the frame's
+      own set. View 0 is flat MSP (score 0) and view k + 1 is split k (score
+      2 + k);
+    * ``scores``, float32 [2 + S, N], in score order (``score_names``): u,
+      Energy, then g of each split. u and g are stored as log10 of at least
+      ``LOG_FLOOR``, computed in float64, and Energy as it is;
+    * ``score_names`` and ``view_names`` (the prediction views), and ``tau95``
+      (float64 [1 + S]), the threshold of each prediction view: the lower edge
+      of its tau95 bin;
+    * ``window`` (float64 [3]), ``(cx, cy, h)`` of the close-up window around
+      the largest OOD object;
+    * ``rank``, ``set``, ``sequence``, ``frame_id``, ``sample_id``, ``pick``
+      and ``lidar_path`` (the PLY).
+
+    The work of a sample is independent of the others, so ``workers`` processes
+    share it, and the files do not depend on ``workers``. An unknown sample, a
+    ``tau_index`` that does not fit the splits and two samples with one file
+    name raise ``ValueError`` before anything is written. A frame that does not
+    line up with its PLY raises ``AlignmentError``. A frame with no OOD point,
+    or with another number than the sample's ``n_ood``, raises ``SampleError``.
+    Any other error of a frame raises a ``RuntimeError`` that names it. After
+    an error the samples not yet started are cancelled, and the error is
+    raised once the running ones have finished.
+    """
+    if workers < 1:
+        raise ValueError(f'workers must be at least 1, got {workers}')
+    if not osp.isdir(out_dir):
+        raise FileNotFoundError(f'the output folder {out_dir} does not exist')
+    axis = S.score_axis([split['name'] for split in splits])
+    n_scores = len(axis['names'])
+    for set_key in sorted({sample['set'] for sample in samples}):
+        if set_key not in tau_index:
+            raise ValueError(f"tau_index has no entry for the set '{set_key}'")
+        if len(tau_index[set_key]) != n_scores:
+            raise ValueError(
+                f"tau_index['{set_key}'] has {len(tau_index[set_key])} "
+                f'entries but these splits give {n_scores} scores: it was '
+                'made for other splits')
+    by_id = {(frame['set'], frame['sample_id']): frame for frame in frames}
+    names = [sidecar_name(sample) + '.npz' for sample in samples]
+    for sample in samples:
+        if (sample['set'], sample['sample_id']) not in by_id:
+            raise ValueError(
+                f"sample {sample['sample_id']} ({sample['set']}) is not one "
+                'of the frames')
+    for name in sorted(set(names)):
+        if names.count(name) > 1:
+            raise ValueError(
+                f'two samples would write the same sidecar {name}')
+
+    samples_dir = osp.join(out_dir, 'samples')
+    os.makedirs(samples_dir, exist_ok=True)
+    tasks = [(sample, by_id[sample['set'], sample['sample_id']],
+              tau_index[sample['set']], osp.join(samples_dir, name))
+             for sample, name in zip(samples, names)]
+    masks, lut = split_masks(splits), label_lut()
+    executor = None
+    try:
+        if min(workers, len(tasks)) <= 1:
+            _init_worker(lut, masks, axis)
+            return list(map(_sidecar_task, tasks))
+        executor = ProcessPoolExecutor(
+            min(workers, len(tasks)), initializer=_init_worker,
+            initargs=(lut, masks, axis))
+        # map cancels the samples that have not started when one fails
+        return list(executor.map(_sidecar_task, tasks))
+    finally:
+        _WORKER.clear()
+        if executor is not None:
+            executor.shutdown(wait=True)

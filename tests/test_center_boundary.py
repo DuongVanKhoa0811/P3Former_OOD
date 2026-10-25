@@ -3,9 +3,11 @@ the center/boundary analysis: the alignment check of a logit dump with its PLY,
 the evaluation labels, the edge distance, the region and band of a point, and
 the 35 float64 scores; the list of the robust splits read from the sweep logs;
 the pass over both dumps that adds every frame to the per-block histograms
-(list_frames, accumulate, save_hist and load_hist); and the three tables that
+(list_frames, accumulate, save_hist and load_hist); the three tables that
 come out of those histograms (set_hists and summarise: metrics, bootstrap
-intervals and verdicts).
+intervals and verdicts); and the sample frames, chosen from the labels alone,
+with the sidecar of each (select_samples, largest_ood_object, closeup_window,
+outcome_codes and write_sidecars).
 
 Run from the repo root:
     /home/khoadv/miniconda3/envs/p3former/bin/python tests/test_center_boundary.py
@@ -804,6 +806,311 @@ def test_summarise_tables():
     print('test_summarise_tables passed')
 
 
+def _rows(seq, counts, set_='test'):
+    return [dict(set=set_, sequence=seq, frame_id=f'{i:08d}', sample_id=f'{seq}/{i:08d}', n_ood=c)
+            for i, c in enumerate(counts)]
+
+
+def test_select_samples():
+    rows = (_rows('A', [500, 9000, 1200, 9000, 3000, 4000])      # most: tie -> 1; median of 5 eligible -> 4000
+            + _rows('B', [10, 999, 20])                           # nothing >= 1000: most only
+            + _rows('C', [0, 0])                                  # no OOD point: no pick
+            + _rows('D', [2000, 50], 'cetran')                    # median is the most: one pick
+            + _rows('E', [1000, 1000, 1500, 1000, 7000], 'cetran'))   # median 1000 at the lowest id
+    picks = CB.select_samples(rows, previews=('A/00000004', 'E/00000004', 'Z/00000000'))
+    assert [(p['rank'], p['sample_id'], p['pick']) for p in picks] == [
+        (1, 'A/00000001', 'most'), (2, 'A/00000005', 'median'), (3, 'A/00000004', 'preview'),
+        (4, 'B/00000001', 'most'), (5, 'D/00000000', 'most'),
+        (6, 'E/00000004', 'most'), (7, 'E/00000000', 'median')]   # E/4 already picked; Z absent
+    six = [r for k, seq in enumerate('UVWXYZ') for r in _rows(seq, [1500, 3000, 2000], 'test' if k < 3 else 'cetran')]
+    assert len(CB.select_samples(six, previews=('U/00000000', 'Z/00000000'))) == 14   # the most there can be
+
+    # --- beyond the brief: the rule's constants, the rows, the order, the ties, the median and the previews ---
+    assert CB.PREVIEW_FRAMES == ('(2024-04-29) One-North Route 2 Day/00000570', '(2026-02-04) Cetran Run AM/00001441')
+    assert (CB.MEDIAN_MIN_OOD, CB.OBJECT_RADIUS, CB.MIN_HALF, CB.HALF_PAD, CB.LOG_FLOOR) == (1000, 0.6, 8.0, 2.0, 1e-300)
+    assert picks[0] == dict(rows[1], rank=1, pick='most')           # the row of the frame, plus its rank and pick
+    assert all('rank' not in r and 'pick' not in r for r in rows)   # the rows given are left alone
+    # the order is by set (Test first), then by first appearance of the sequence, whatever the order of the rows
+    mixed = CB.select_samples(_rows('D', [2000, 50], 'cetran') + _rows('B', [10, 999, 20]) + _rows('A', [3000, 10]), previews=())
+    assert [p['sample_id'] for p in mixed] == ['B/00000001', 'A/00000000', 'D/00000000']
+    # a tie goes to the lower frame id, for the most and for the median, not to the row that comes first
+    assert [p['sample_id'] for p in CB.select_samples(_rows('A', [7, 9, 9])[::-1], previews=())] == ['A/00000001']
+    backwards = CB.select_samples(_rows('E', [1000, 1000, 1500, 1000, 7000])[::-1], previews=())
+    assert [(p['sample_id'], p['pick']) for p in backwards] == [('E/00000004', 'most'), ('E/00000000', 'median')]
+    # the median of an even number of eligible counts is the lower middle one
+    even = CB.select_samples(_rows('F', [1000, 2000, 3000, 4000]), previews=())
+    assert [(p['sample_id'], p['pick']) for p in even] == [('F/00000003', 'most'), ('F/00000001', 'median')]
+    # a preview comes after the picks of its own sequence; one that is already picked is not added again
+    both = CB.select_samples(_rows('G', [100, 5000, 2000, 1500]) + _rows('H', [3000]),
+                             previews=('H/00000000', 'G/00000000', 'G/00000002', 'G/00000000'))
+    assert [(p['sample_id'], p['pick']) for p in both] == [
+        ('G/00000001', 'most'), ('G/00000002', 'median'), ('G/00000000', 'preview'), ('H/00000000', 'most')]
+    # without the argument the two preview frames of the project are the previews
+    one_north = '(2024-04-29) One-North Route 2 Day'
+    default = CB.select_samples([dict(set='test', sequence=one_north, frame_id=f'{i:08d}', sample_id=f'{one_north}/{i:08d}', n_ood=c)
+                                 for i, c in ((570, 5), (571, 50))])
+    assert [(p['frame_id'], p['pick']) for p in default] == [('00000571', 'most'), ('00000570', 'preview')]
+    assert CB.select_samples([]) == []
+    with pytest.raises(ValueError, match='set'):                    # a set that is not Test or Cetran would be dropped silently
+        CB.select_samples(_rows('A', [5], 'train'))
+    print('test_select_samples passed')
+
+
+def test_largest_object_and_window():
+    grid = lambda nx, ny, nz: np.stack(np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz)), -1).reshape(-1, 3) * 0.3
+    small = grid(10, 10, 1) + [20, 5, 0]
+    big = grid(10, 10, 3) + [10, 5, 0]
+    lone = np.arange(20)[:, None] * [2.0, 0, 0] + [40, 40, 0]
+    idx = CB.largest_ood_object(np.concatenate([small, big, lone]).astype(np.float32))
+    assert sorted(idx.tolist()) == list(range(100, 400))
+    assert CB.closeup_window(np.array([[8, 4, 0], [12, 6, 2], [10, 5, 1]], np.float32)) == (10.0, 5.0, 8.0)
+    assert CB.closeup_window(np.array([[0, 0, 0], [30, 6, 0]], np.float32)) == (15.0, 3.0, 17.0)
+
+    # --- beyond the brief: ties, the radius, tiny inputs, and the half-size rule ---
+    twin = np.concatenate([grid(10, 10, 1), grid(10, 10, 1) + [30, 0, 0]]).astype(np.float32)
+    assert CB.largest_ood_object(twin).tolist() == list(range(100))                  # equal objects: the one with the first point
+    assert CB.largest_ood_object(np.concatenate([twin[100:], twin[:100]])).tolist() == list(range(100))
+    line = (np.arange(5)[:, None] * [0.3, 0, 0]).astype(np.float32)
+    assert CB.largest_ood_object(line).tolist() == [0, 1, 2, 3, 4]
+    assert CB.largest_ood_object(line, radius=0.2).tolist() == [0]                   # nothing joins: the first point alone
+    gap = np.array([[0, 0, 0], [0.59, 0, 0], [1.3, 0, 0], [1.88, 0, 0], [2.4, 0, 0]], np.float32)   # gaps 0.59, 0.71, 0.58, 0.52
+    assert CB.largest_ood_object(gap).tolist() == [2, 3, 4]                          # 0.6 m is the default: 0.71 splits the object
+    assert CB.largest_ood_object(np.zeros((1, 3), np.float32)).tolist() == [0]
+    with pytest.raises(ValueError, match='no points'):
+        CB.largest_ood_object(np.zeros((0, 3), np.float32))
+    window = CB.closeup_window(np.array([[0, 0, 0], [30, 6, 0]], np.float32))
+    assert all(type(v) is float for v in window)
+    assert CB.closeup_window(np.array([[1, 0, 0], [1, 12, 5]], np.float32)) == (1.0, 6.0, 8.0)   # 12 / 2 + 2 = 8: not above the minimum
+    assert CB.closeup_window(np.array([[1, 0, 0], [1, 14, 5]], np.float32)) == (1.0, 7.0, 9.0)   # 14 / 2 + 2; the height does not count
+    assert CB.closeup_window(np.array([[5, 5, 0]], np.float32)) == (5.0, 5.0, 8.0)               # one point
+    assert CB.closeup_window(np.array([[0, 0, 0], [1, 0, 0], [10, 6, 0]], np.float32)) == (5.0, 3.0, 8.0)   # the midpoint, not the mean
+    print('test_largest_object_and_window passed')
+
+
+def test_outcome_codes():
+    valid = np.array([0, 1, 1, 1, 1], bool)
+    ood = np.array([0, 0, 1, 0, 1], bool)
+    pred = np.array([1, 0, 1, 1, 0], bool)
+    assert CB.outcome_codes(valid, ood, pred).tolist() == [CB.IGNORED, CB.TN, CB.TP, CB.FP, CB.FN]
+
+    # --- beyond the brief: the codes, the dtype, every combination, the colours and the names of the views ---
+    assert (CB.IGNORED, CB.TN, CB.TP, CB.FP, CB.FN) == (0, 1, 2, 3, 4)
+    assert CB.outcome_codes(valid, ood, pred).dtype == np.uint8
+    valid8 = np.array([0, 0, 0, 0, 1, 1, 1, 1], bool)
+    ood8 = np.array([0, 0, 1, 1, 0, 0, 1, 1], bool)
+    pred8 = np.array([0, 1, 0, 1, 0, 1, 0, 1], bool)
+    assert CB.outcome_codes(valid8, ood8, pred8).tolist() == [0, 0, 0, 0, CB.TN, CB.FP, CB.FN, CB.TP]   # ignored whatever it says
+    assert CB.COLOURS == {'id': '#2CA02C', 'ood': '#1A5FD0', 'ignored': '#BDBDBD', 'id_boundary': '#FF8C00',
+                          'ood_boundary': '#D61AD6', 'fp': '#E41A1C', 'fn': '#E6AB02'}
+    assert CB.prediction_views(['s1', 's2']) == ['flat-msp', 's1', 's2']
+    assert CB.view_names(['s1', 's2']) == ['000_gt', '001_region', '002_flat-msp', '003_s1', '004_s2']
+    assert CB.view_names([f's{i}' for i in range(33)])[-1] == '035_s32'
+    print('test_outcome_codes passed')
+
+
+def _frame_of(frames, sample):
+    return next(f for f in frames if f['sample_id'] == sample['sample_id'])
+
+
+def _check_every_sidecar(ds, out, samples, paths):
+    """Every key, view and score of every sidecar against the primitives, and the metadata of the sample."""
+    names = [s['name'] for s in ds['splits']]
+    keys = {'xyz', 'label', 'd', 'region', 'outcome', 'scores', 'score_names', 'view_names', 'tau95', 'window',
+            'rank', 'set', 'sequence', 'frame_id', 'sample_id', 'pick', 'lidar_path'}
+    kinds, masks, n_views = ['u', 'energy'] + ['g'] * len(names), CB.split_masks(ds['splits']), 1 + len(names)
+    with zipfile.ZipFile(paths[0]) as z:                          # np.savez_compressed
+        assert {info.compress_type for info in z.infolist()} == {zipfile.ZIP_DEFLATED}
+    for sample, path in zip(samples, paths):
+        frame = _frame_of(ds['frames'], sample)
+        tau = out['tau_index'][frame['set']]                       # Test's or Cetran's own threshold, per sample
+        with np.load(path) as sc, np.load(frame['npz']) as z:
+            n = len(z['ood'])
+            assert set(sc.files) == keys
+            assert {k: sc[k].dtype for k in ('xyz', 'label', 'd', 'region', 'outcome', 'scores', 'tau95', 'window')} == dict(
+                xyz=np.float32, label=np.uint8, d=np.float32, region=np.uint8, outcome=np.uint8, scores=np.float32,
+                tau95=np.float64, window=np.float64)
+            assert sc['xyz'].shape == (n, 3) and sc['scores'].shape == (2 + len(names), n) and sc['outcome'].shape == (n_views, n)
+            assert sc['tau95'].shape == (n_views,) and sc['window'].shape == (3,)
+            assert list(sc['score_names']) == ['flat-msp', 'flat-energy'] + names     # the rows of scores
+            assert list(sc['view_names']) == CB.prediction_views(names)               # the rows of outcome and tau95
+            assert (int(sc['rank']), str(sc['set']), str(sc['sequence']), str(sc['frame_id']), str(sc['sample_id']),
+                    str(sc['pick']), str(sc['lidar_path'])) == (sample['rank'], frame['set'], frame['sequence'],
+                                                                frame['frame_id'], frame['sample_id'], sample['pick'], frame['ply'])
+            # the ground truth is the dump's own, and the geometry is the module's
+            valid, ood = z['valid'], z['ood']
+            assert np.array_equal(sc['label'] == CB.OOD_LABEL, ood) and np.array_equal(sc['label'] != CB.IGNORED_LABEL, valid)
+            assert np.array_equal(sc['label'], CB.eval_labels(z['mapped'], ood))
+            assert np.array_equal(sc['d'], CB.edge_distance(sc['xyz'], sc['label']))
+            assert np.array_equal(sc['region'], CB.regions_and_bands(sc['d'])[0])
+            # every score row: log10 of u and of each g, and Energy as it is; every view with the threshold of its own score
+            scores = CB.frame_scores(z['logits'], masks)
+            for row, kind in enumerate(kinds):
+                expected = scores[row] if kind == 'energy' else np.log10(np.maximum(scores[row], 1e-300))
+                assert np.allclose(sc['scores'][row], expected, atol=1e-5, rtol=1e-6), (sample['sample_id'], row)
+            for view in range(n_views):
+                row = 0 if view == 0 else 1 + view                  # flat-msp is score 0, split j is score 2 + j (view j + 1)
+                edges = S.fine_edges(kinds[row])
+                predicted = S.bin_index(scores[row], edges) >= tau[row]
+                assert np.array_equal(sc['outcome'][view], CB.outcome_codes(valid, ood, predicted)), (sample['sample_id'], view)
+                assert sc['tau95'][view] == edges[tau[row]] == out['tau'][frame['set']][row]
+                assert np.array_equal(sc['outcome'][view] == CB.IGNORED, ~valid)
+                assert (sc['outcome'][view] == CB.TP).sum() + (sc['outcome'][view] == CB.FN).sum() == ood.sum()
+            assert len({sc['outcome'][view].tobytes() for view in range(n_views)}) > 1    # the views are not copies of one
+            # the window: the largest OOD object of the frame (the fixture's 2 m blob at (12, -4)), within the minimum half-size
+            obj = CB.largest_ood_object(sc['xyz'][ood])
+            assert sc['window'].tolist() == list(CB.closeup_window(sc['xyz'][ood][obj]))
+            assert abs(sc['window'][0] - 12) < 1 and abs(sc['window'][1] + 4) < 1 and sc['window'][2] == 8.0
+
+
+def _check_sidecar_thresholds_floor_and_pool(ds, out, samples, paths, tmp):
+    """A threshold above 0.5, scores of exactly 0, and the pool: the cases the fixture's own numbers do not reach."""
+    masks, u_edges = CB.split_masks(ds['splits']), S.fine_edges('u')
+    # flat MSP has bins up to 1, the g bins end at 0.5: a threshold at 0.6 is read from flat MSP's own bins
+    high = int(S.bin_index(np.array([0.6]), u_edges)[0])
+    assert high > len(S.fine_edges('g')) - 2
+    custom = {key: np.concatenate([[high], tau[1:]]) for key, tau in out['tau_index'].items()}
+    n_predicted = 0
+    with tempfile.TemporaryDirectory() as other:
+        for sample, path in zip(samples, CB.write_sidecars(samples, ds['frames'], ds['splits'], custom, other)):
+            frame = _frame_of(ds['frames'], sample)
+            with np.load(path) as sc, np.load(frame['npz']) as z:
+                expected = CB.outcome_codes(z['valid'], z['ood'], S.bin_index(CB.frame_scores(z['logits'], masks)[0], u_edges) >= high)
+                assert np.array_equal(sc['outcome'][0], expected) and sc['tau95'][0] == u_edges[high]
+                n_predicted += int(((expected == CB.TP) | (expected == CB.FP)).sum())
+    assert n_predicted > 0
+
+    # the pool, not this process, does the work, and the files are the same as one process writes
+    pids, real_analyse_frame = os.path.join(tmp, 'pids.txt'), CB.analyse_frame
+
+    def traced(frame, lut, masks):                                 # the forked workers inherit the patched function
+        with open(pids, 'a') as fh:
+            fh.write(f'{os.getpid()}\n')
+        return real_analyse_frame(frame, lut, masks)
+    CB.analyse_frame = traced
+    try:
+        with tempfile.TemporaryDirectory() as pooled:
+            pooled_paths = CB.write_sidecars(samples, ds['frames'], ds['splits'], out['tau_index'], pooled, workers=3)
+            for one, other_path in zip(paths, pooled_paths):
+                assert os.path.basename(one) == os.path.basename(other_path)
+                with np.load(one) as a, np.load(other_path) as b:
+                    assert set(a.files) == set(b.files)
+                    assert all(np.array_equal(a[k], b[k]) and a[k].dtype == b[k].dtype for k in a.files)
+    finally:
+        CB.analyse_frame = real_analyse_frame
+    with open(pids) as fh:
+        analysed_by = fh.read().split()
+    assert len(analysed_by) == len(samples) and str(os.getpid()) not in analysed_by   # one analyse_frame per sample, in the pool
+
+    # u and g are exactly 0 when the top logit leads by more than 745 (float64 underflow): stored as -300, not -inf
+    with tempfile.TemporaryDirectory() as damaged:
+        shutil.copytree(ds['dump_root'], os.path.join(damaged, 'dump'))
+        frames = CB.list_frames(os.path.join(damaged, 'dump'), ds['data_root'])
+        npz = _frame_of(frames, samples[0])['npz']
+        with np.load(npz) as z:
+            data = {k: z[k] for k in z.files}
+        data['logits'][:5] = 0
+        data['logits'][:5, 5] = 30000
+        np.savez(npz, **data)
+        with np.load(CB.write_sidecars(samples[:1], frames, ds['splits'], out['tau_index'], damaged)[0]) as sc:
+            assert np.isfinite(sc['scores']).all()
+            assert (sc['scores'][[0] + list(range(2, len(sc['scores']))), :5] == -300).all()
+            assert (sc['scores'][1, :5] == -30000).all()            # Energy is stored as it is, not as a log
+
+
+def _check_sidecar_refusals_and_errors(ds, out, samples, tmp):
+    """Input that cannot give a sidecar is refused, and the errors of a frame name it, in this process and in the pool."""
+    pick = samples[0]
+    no_ood = dict(set='test', sequence='(2024-01-01) Seq A', frame_id='00000000', sample_id='(2024-01-01) Seq A/00000000',
+                  n_ood=0, rank=1, pick='most')                     # the first frame of a set has no OOD point
+    assert issubclass(CB.AlignmentError, ValueError) and issubclass(CB.SampleError, ValueError)
+    with tempfile.TemporaryDirectory() as empty:
+        def sidecars(samples=(pick, ), tau=out['tau_index'], where=empty, **kwargs):
+            return CB.write_sidecars(list(samples), ds['frames'], ds['splits'], tau, where, **kwargs)
+        refused = (
+            (r'Seq A/00000000.*no OOD', dict(samples=[no_ood])),                   # no object to centre the window on
+            (r'n_ood', dict(samples=[dict(pick, n_ood=pick['n_ood'] + 1)])),        # the row comes from another run
+            (r'nowhere/00000000', dict(samples=[dict(pick, sample_id='nowhere/00000000')])),
+            (r'same sidecar', dict(samples=[pick, pick])),                          # two samples, one file
+            (r"tau_index\['test'\]", dict(tau={k: v[:-1] for k, v in out['tau_index'].items()})),   # made for other splits
+            (r'tau_index', dict(tau={'cetran': out['tau_index']['cetran']})),       # no threshold for the set of the sample
+            (r'workers', dict(workers=0)))
+        for message, kwargs in refused:
+            with pytest.raises(ValueError, match=message):
+                sidecars(**kwargs)
+        assert not any(files for _, _, files in os.walk(empty))
+        with pytest.raises(FileNotFoundError):                                      # like summarise, before any work
+            sidecars(where=os.path.join(tmp, 'nowhere'))
+        assert sidecars(samples=[]) == []
+
+    # a frame that does not line up, a frame without OOD points and a damaged file, next to a good frame
+    with tempfile.TemporaryDirectory() as damaged:
+        shutil.copytree(ds['dump_root'], os.path.join(damaged, 'dump'))
+        frames = CB.list_frames(os.path.join(damaged, 'dump'), ds['data_root'])
+        misaligned, truncated = samples[1], samples[2]
+        npz = _frame_of(frames, misaligned)['npz']
+        with np.load(npz) as z:
+            data = {k: z[k] for k in z.files}
+        data['mapped'][0] = (data['mapped'][0] + 1) % 24
+        np.savez(npz, **data)
+        npz = _frame_of(frames, truncated)['npz']
+        with open(npz, 'rb') as fh:
+            whole = fh.read()
+        with open(npz, 'wb') as fh:
+            fh.write(whole[:len(whole) // 2])
+        for workers in (1, 2):
+            def write(bad):
+                return CB.write_sidecars([pick, bad], frames, ds['splits'], out['tau_index'], damaged, workers=workers)
+            with pytest.raises(CB.AlignmentError, match=re.escape(misaligned['sample_id'])):
+                write(misaligned)
+            with pytest.raises(CB.SampleError, match=r'Seq A/00000000.*no OOD'):
+                write(no_ood)
+            with pytest.raises(RuntimeError, match=r'^' + re.escape(truncated['sample_id']) + r' \(.*\.npz\): '):
+                write(truncated)                                    # a damaged file's own message names neither frame nor file
+
+
+def test_sidecars():
+    ds = fx.accumulated_dataset()
+    with tempfile.TemporaryDirectory() as tmp:
+        out = CB.summarise(ds['acc'], ds['splits'], tmp, n_resamples=20)
+        samples = CB.select_samples(CB.frame_table(ds['acc']), previews=())
+        paths = CB.write_sidecars(samples, ds['frames'], ds['splits'], out['tau_index'], tmp)
+        assert len(paths) == len(samples) > 0
+        assert os.path.basename(paths[0]) == CB.sidecar_name(samples[0]) + '.npz'
+        frame = next(f for f in ds['frames'] if f['sample_id'] == samples[0]['sample_id'])
+        ply = read_dso_ply(frame['ply'])
+        with np.load(paths[0]) as sc, np.load(frame['npz']) as z:
+            assert np.array_equal(sc['xyz'], np.stack([ply['x'], ply['y'], ply['z']], 1))
+            u = CB.frame_scores(z['logits'], CB.split_masks(ds['splits']))[0]
+            valid, ood = sc['label'] != CB.IGNORED_LABEL, sc['label'] == CB.OOD_LABEL
+            pred = S.bin_index(u, S.fine_edges('u')) >= out['tau_index'][frame['set']][0]
+            assert np.array_equal(sc['outcome'][0], CB.outcome_codes(valid, ood, pred))
+            assert np.allclose(sc['scores'][0], np.log10(np.maximum(u, 1e-300)), atol=1e-5)
+            assert sc['outcome'].shape == (1 + len(ds['splits']), len(u)) and sc['window'][2] >= 8.0
+            # the last split's view reads that split's own threshold, tau_index[2 + k], and its own g score
+            k = len(ds['splits']) - 1
+            g = CB.frame_scores(z['logits'], CB.split_masks(ds['splits']))[2 + k]
+            pred_k = S.bin_index(g, S.fine_edges('g')) >= out['tau_index'][frame['set']][2 + k]
+            assert np.array_equal(sc['outcome'][len(ds['splits'])], CB.outcome_codes(valid, ood, pred_k))
+            assert np.allclose(sc['scores'][2 + k], np.log10(np.maximum(g, 1e-300)), atol=1e-5)
+
+        # --- beyond the brief: the frame table and the sample names, then every sidecar, the pool and the refusals ---
+        table = CB.frame_table(ds['acc'])                          # labels only, one row per frame, in pkl order, Test first
+        assert [(r['set'], r['sequence'], r['frame_id'], r['sample_id']) for r in table] == \
+            [(f['set'], f['sequence'], f['frame_id'], f['sample_id']) for f in ds['frames']]
+        assert [r['n_ood'] for r in table] == [(i * 97) % 1600 for i in list(range(110)) + list(range(86))]
+        assert all(set(r) == {'set', 'sequence', 'frame_id', 'sample_id', 'n_ood'} for r in table)
+        assert all(type(r['n_ood']) is int and type(r['sample_id']) is str and type(r['sequence']) is str for r in table)
+        assert CB.sidecar_name(dict(rank=3, sequence='(2024-04-29) One-North Route 2 Day', frame_id='00000570')) == \
+            '03_2024-04-29-One-North-Route-2-Day_00000570'
+        assert [p['pick'] for p in samples] == ['most', 'median'] * 4 and [p['rank'] for p in samples] == list(range(1, 9))
+        assert sorted(os.listdir(os.path.join(tmp, 'samples'))) == sorted(os.path.basename(p) for p in paths)   # no temporary file
+        assert all(p == os.path.join(tmp, 'samples', CB.sidecar_name(s) + '.npz') for p, s in zip(paths, samples))
+        _check_every_sidecar(ds, out, samples, paths)
+        _check_sidecar_thresholds_floor_and_pool(ds, out, samples, paths, tmp)
+        _check_sidecar_refusals_and_errors(ds, out, samples, tmp)
+    print('test_sidecars passed')
+
+
 if __name__ == '__main__':
     test_excluded_analyses_not_used()
     test_slug_and_label_lut()
@@ -818,4 +1125,8 @@ if __name__ == '__main__':
     test_alignment_failure_is_fatal()
     test_hist_roundtrip()
     test_summarise_tables()
+    test_select_samples()
+    test_largest_object_and_window()
+    test_outcome_codes()
+    test_sidecars()
     print('ALL TESTS PASSED')
