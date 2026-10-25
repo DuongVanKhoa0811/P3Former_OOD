@@ -103,8 +103,9 @@ anyone reads the results, so a FAIL is never left out of ``checks.md``:
   scored the same dumps;
 * ``run_checks`` runs the seven checks (alignment, totals, point counts, split
   list, sweep, range, samples) and ``write_checks`` writes ``checks.md``;
-* ``ensure_outside_data`` refuses an output folder inside the data tree, and
-  ``write_meta`` writes ``meta.json``, the last file of a run;
+* ``ensure_outside_data`` refuses an output folder anywhere under the repo's
+  ``data/`` folder, the data root or its annotation tree, and ``write_meta``
+  writes ``meta.json``, the last file of a run;
 * ``main`` runs the whole pipeline, from the sweep logs to ``checks.md``:
 
       python tools/center_boundary/center_boundary.py [--dump-root DIR]
@@ -1816,20 +1817,37 @@ def compare_with_sweep(hists: Mapping[str, Mapping[str, np.ndarray]],
 def ensure_outside_data(path: str, data_root: str) -> None:
     """Raise ``ValueError`` if writing to ``path`` would be under the data.
 
-    ``path`` is refused when its real path (``os.path.realpath``, so a
-    symlink is followed) is the real path of ``data_root`` or of
-    ``<data_root>/annotations``, or lies inside either. The annotation folder
-    is usually a link to the dataset's own tree, so a path that resolves into
-    that tree is refused too. ``path`` does not have to exist.
+    The protected folders are the repo's ``data/`` folder
+    (``<repo>/data``, with ``<repo>`` read from ``_REPO_ROOT`` when the
+    function is called), ``data_root`` and ``<data_root>/annotations``. A
+    ``path`` is refused when it is one of them or lies inside one, in any
+    reading of both sides:
+
+    * as written, with ``..`` folded away and no link followed
+      (``os.path.abspath``), so ``data/semantickitti/cb`` is refused, though
+      that link leads out of the repo, and so is
+      ``data/dso/annotations/../cb``, though the annotation link leads out of
+      ``data/dso``;
+    * as it leads, every link followed (``os.path.realpath``), so a link into
+      ``data/`` is refused, and so is a path in the dataset's own tree that
+      ``<data_root>/annotations`` links to.
+
+    Paths are compared by their components, never by a string prefix, so
+    ``data2/cb`` is not inside ``data/``. A relative ``path`` or ``data_root``
+    is read from the working directory. ``path`` does not have to exist, and
+    nothing is created or touched.
     """
-    target = osp.realpath(path)
-    for protected in (data_root, osp.join(data_root, 'annotations')):
-        root = osp.realpath(protected)
-        if osp.commonpath([target, root]) == root:
-            raise ValueError(
-                f"{path} is inside the data folder {protected} (it resolves "
-                f'to {target}); this tool never writes under the data: '
-                'choose another --out-dir')
+    readings = list(dict.fromkeys((osp.abspath(path), osp.realpath(path))))
+    for protected in (osp.join(_REPO_ROOT, 'data'), data_root,
+                      osp.join(data_root, 'annotations')):
+        for root in dict.fromkeys(
+                (osp.abspath(protected), osp.realpath(protected))):
+            for target in readings:
+                if osp.commonpath([target, root]) == root:
+                    raise ValueError(
+                        f'{path} is inside the data folder {protected} '
+                        f'({target} lies in {root}); this tool never writes '
+                        'under the data: choose another --out-dir')
 
 
 def _set_totals(acc: Mapping[str, np.ndarray]) -> Dict[str, Dict[str, int]]:
@@ -2299,7 +2317,8 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     parser.add_argument('--out-dir', default=None,
                         help='the output folder (default: '
                              '<dump-root>/center_boundary). It must not be '
-                             'inside the data')
+                             "inside the repo's data/ folder or the data "
+                             'root')
     parser.add_argument('--workers', type=int,
                         default=min(16, os.cpu_count() or 1),
                         help='worker processes (default: %(default)s)')

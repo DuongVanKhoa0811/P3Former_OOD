@@ -1608,41 +1608,100 @@ def _tree(folder):
             for top, _, names in os.walk(folder) for name in names}
 
 
-def _check_data_refusals(ds):
-    with tempfile.TemporaryDirectory() as root:
-        # as on server A, annotations is a link to the dataset's own tree, outside the data folder
-        data, tree = os.path.join(root, 'data', 'dso'), os.path.join(root, 'ssd', 'Annotation_Final')
-        os.makedirs(data)
-        os.makedirs(tree)
-        os.symlink(tree, os.path.join(data, 'annotations'))
-        for bad in (tree, os.path.join(tree, 'cb'), os.path.join(data, 'annotations', 'deep', 'cb'), os.path.join(data, 'annotations')):
-            with pytest.raises(ValueError, match='inside the data folder'):
-                CB.ensure_outside_data(bad, data)
-        for fine in (os.path.join(root, 'data', 'dso2', 'cb'), os.path.join(root, 'ssd', 'other'), os.path.join(root, 'ssd'),
-                     os.path.join(root, 'dso')):                        # a name that merely starts like the data folder's is fine
-            CB.ensure_outside_data(fine, data)
-        here = os.getcwd()
-        try:
-            os.chdir(root)                                                # relative paths are compared by where they lead
-            for bad in ('data/dso/cb', 'data/dso/../dso/cb', 'data/dso'):
-                with pytest.raises(ValueError):
-                    CB.ensure_outside_data(bad, 'data/dso')
-            CB.ensure_outside_data('out', 'data/dso')
-            CB.ensure_outside_data('data/dso2', 'data/dso')
-        finally:
-            os.chdir(here)
+def _all_paths(folder):
+    """Every folder and file under a folder (the folder included), to see that nothing was created or removed."""
+    return sorted([folder] + [os.path.join(top, name) for top, dirs, names in os.walk(folder) for name in dirs + names])
 
-    # the command line refuses before it creates or writes anything
-    before = _tree(ds['data_root'])
-    args = ['--dump-root', ds['dump_root'], '--data-root', ds['data_root']]
-    with tempfile.TemporaryDirectory() as tmp:
-        link = os.path.join(tmp, 'link')
-        os.symlink(ds['data_root'], link)
-        for target in (os.path.join(ds['data_root'], 'cb'), os.path.join(ds['data_root'], 'annotations', 'cb'), os.path.join(link, 'cb')):
+
+def _check_data_refusals(ds):
+    real_repo, root_args = CB._REPO_ROOT, ['--dump-root', ds['dump_root'], '--data-root', ds['data_root']]
+    with tempfile.TemporaryDirectory() as root:
+        # A repo-like layout, as on server A: data/dso holds the pkls and a link to the annotation tree, data/semantickitti is a
+        # link to a tree outside the repo, the repo has folders that start like data, and a link leads into data/.
+        repo, ssd = os.path.join(root, 'repo'), os.path.join(root, 'ssd')
+        data_dir, other = os.path.join(repo, 'data'), os.path.join(root, 'elsewhere', 'dso')
+        data, tree, kitti = os.path.join(data_dir, 'dso'), os.path.join(ssd, 'Annotation_Final'), os.path.join(ssd, 'SemanticKITTI')
+        for folder in (data, tree, kitti, other, os.path.join(repo, 'data2')):
+            os.makedirs(folder)
+        os.symlink(tree, os.path.join(data, 'annotations'))
+        os.symlink(kitti, os.path.join(data_dir, 'semantickitti'))
+        os.symlink(data_dir, os.path.join(root, 'into_data'))
+        os.symlink(data, os.path.join(root, 'dso_link'))                     # a data root that is given by a link
+        layout = _all_paths(root)
+
+        def refused(path, data_root=data):
             with pytest.raises(ValueError, match='inside the data folder'):
-                CB.main(args + ['--out-dir', target])
-            assert not os.path.exists(target) and not os.path.exists(os.path.realpath(target))
-    assert _tree(ds['data_root']) == before and not os.path.exists(os.path.join(ds['data_root'], 'cb'))
+                CB.ensure_outside_data(path, data_root)
+
+        CB._REPO_ROOT = repo                                                # the guard reads the repo's data folder when it is called
+        try:
+            # anywhere in the repo's data/, whatever the data root is: the folder, the likeliest typo, a link in it and the paths
+            # through it, a link that leads into it, and a path with .. given lexically (really it leaves data/dso by the link)
+            for bad in (data_dir, os.path.join(data_dir, 'cb'), os.path.join(data_dir, 'semantickitti'),
+                        os.path.join(data_dir, 'semantickitti', 'cb'), os.path.join(root, 'into_data'),
+                        os.path.join(root, 'into_data', 'cb'), os.path.join(data, 'annotations', '..', 'cb'),
+                        os.path.join(data_dir, '..', 'data', 'cb')):
+                refused(bad)
+                refused(bad, other)
+            # the data root, its annotation folder and the annotation tree it links to
+            for bad in (data, os.path.join(data, 'cb'), os.path.join(data, 'annotations'), os.path.join(data, 'annotations', 'deep', 'cb'),
+                        tree, os.path.join(tree, 'cb')):
+                refused(bad)
+            refused(other, other)
+            refused(os.path.join(other, 'cb'), other)
+            # the data root as the link spells it: a path inside the link as written is refused, though it leads out of the link's target
+            link = os.path.join(root, 'dso_link')
+            for bad in (link, os.path.join(link, 'cb'), os.path.join(link, 'annotations', '..', 'cb')):
+                refused(bad, link)
+            # outside the data: a name that merely starts like a protected one is fine, so is the parent of a protected folder
+            for fine in (os.path.join(root, 'out'), os.path.join(repo, 'data2', 'cb'), os.path.join(repo, 'work_dirs', 'x', 'center_boundary'),
+                         os.path.join(ssd, 'other'), ssd, os.path.join(root, 'elsewhere', 'dso2', 'cb'), os.path.join(root, 'elsewhere', 'cb')):
+                CB.ensure_outside_data(fine, other)
+            for fine in (os.path.join(root, 'out'), os.path.join(repo, 'data2', 'cb'), os.path.join(ssd, 'other'), ssd):
+                CB.ensure_outside_data(fine, data)
+            # relative paths are read from the working directory, both as written and as they lead
+            here = os.getcwd()
+            try:
+                os.chdir(repo)
+                for bad in ('data', './data', 'data/cb', 'data/../data/cb', 'data/semantickitti/cb', 'data/dso/annotations/../cb',
+                            'work_dirs/../data/cb'):
+                    refused(bad, 'data/dso')
+                for fine in ('out', 'data2/cb', '../out', 'work_dirs/x'):
+                    CB.ensure_outside_data(fine, 'data/dso')
+            finally:
+                os.chdir(here)
+
+            # the command line refuses before it creates or writes anything, here and in the fixture's data root
+            with tempfile.TemporaryDirectory() as tmp:
+                link = os.path.join(tmp, 'link')
+                os.symlink(ds['data_root'], link)
+                before = _tree(ds['data_root'])
+                targets = [data_dir, os.path.join(data_dir, 'cb'), os.path.join(data_dir, 'semantickitti', 'cb'),
+                           os.path.join(root, 'into_data', 'cb'), os.path.join(ds['data_root'], 'cb'),
+                           os.path.join(ds['data_root'], 'annotations', 'cb'), os.path.join(link, 'cb')]
+                existed = [os.path.exists(target) for target in targets]
+                for target in targets:
+                    with pytest.raises(ValueError, match='inside the data folder'):
+                        CB.main(root_args + ['--out-dir', target])
+                assert [os.path.exists(target) for target in targets] == existed
+                assert not os.path.exists(os.path.join(ds['data_root'], 'cb')) and _tree(ds['data_root']) == before
+                inside = os.path.join(ds['data_root'], 'dump')               # no --out-dir: the default one is in the dump root
+                with pytest.raises(ValueError, match='inside the data folder'):
+                    CB.main(['--dump-root', inside, '--data-root', ds['data_root']])
+                assert not os.path.exists(inside)
+            assert _all_paths(root) == layout                                 # no call made, changed or removed anything
+        finally:
+            CB._REPO_ROOT = real_repo
+
+    # The repo's real data folder, with calls that only look at the paths: nothing is created, whether or not the folder exists.
+    real_data = os.path.join(real_repo, 'data')
+    for bad in (real_data, os.path.join(real_data, 'cb'), os.path.join(real_data, 'semantickitti', 'cb'),
+                os.path.join(real_data, 'dso', 'annotations', '..', 'cb')):
+        with pytest.raises(ValueError, match='inside the data folder'):
+            CB.ensure_outside_data(bad, ds['data_root'])
+    for fine in (os.path.join(real_repo, 'data2', 'cb'), os.path.join(real_repo, 'work_dirs', 'x', 'center_boundary')):
+        CB.ensure_outside_data(fine, ds['data_root'])
+    assert CB._REPO_ROOT == real_repo
 
 
 def _run_outputs(folder):
@@ -1862,7 +1921,7 @@ def test_out_dir_inside_data_is_refused():
         with pytest.raises(ValueError):
             CB.ensure_outside_data(os.path.join(root, 'link', 'cb'), data)
         CB.ensure_outside_data(os.path.join(root, 'out'), data)
-    # --- beyond the brief: an annotation link, names that share a prefix, relative paths and the command line ---
+    # --- beyond the brief: the repo's data/ folder, an annotation link, names that share a prefix, relative paths and the command line ---
     _check_data_refusals(fx.analysed_dataset())
     print('test_out_dir_inside_data_is_refused passed')
 
