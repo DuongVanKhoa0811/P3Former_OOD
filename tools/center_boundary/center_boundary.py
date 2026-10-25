@@ -104,8 +104,8 @@ anyone reads the results, so a FAIL is never left out of ``checks.md``:
 * ``run_checks`` runs the seven checks (alignment, totals, point counts, split
   list, sweep, range, samples) and ``write_checks`` writes ``checks.md``;
 * ``ensure_outside_data`` refuses an output folder anywhere under the repo's
-  ``data/`` folder, the data root or its annotation tree, and ``write_meta``
-  writes ``meta.json``, the last file of a run;
+  ``data/`` folder or what its links lead to, the data root or its annotation
+  tree, and ``write_meta`` writes ``meta.json``, the last file of a run;
 * ``main`` runs the whole pipeline, from the sweep logs to ``checks.md``:
 
       python tools/center_boundary/center_boundary.py [--dump-root DIR]
@@ -1817,10 +1817,17 @@ def compare_with_sweep(hists: Mapping[str, Mapping[str, np.ndarray]],
 def ensure_outside_data(path: str, data_root: str) -> None:
     """Raise ``ValueError`` if writing to ``path`` would be under the data.
 
-    The protected folders are the repo's ``data/`` folder
-    (``<repo>/data``, with ``<repo>`` read from ``_REPO_ROOT`` when the
-    function is called), ``data_root`` and ``<data_root>/annotations``. A
-    ``path`` is refused when it is one of them or lies inside one, in any
+    The protected folders, all read when the function is called, are
+
+    * the repo's ``data/`` folder (``<repo>/data``, with ``<repo>`` read from
+      ``_REPO_ROOT``);
+    * the real location of each direct entry of ``data/``, so the tree that a
+      link in it leads to (``data/semantickitti``, say) is protected when
+      written as an absolute path too. The parent of such a tree is not;
+    * ``data_root``, and ``<data_root>/annotations``, whose link leads to the
+      dataset's own annotation tree.
+
+    A ``path`` is refused when it is one of them or lies inside one, in any
     reading of both sides:
 
     * as written, with ``..`` folded away and no link followed
@@ -1835,10 +1842,17 @@ def ensure_outside_data(path: str, data_root: str) -> None:
     Paths are compared by their components, never by a string prefix, so
     ``data2/cb`` is not inside ``data/``. A relative ``path`` or ``data_root``
     is read from the working directory. ``path`` does not have to exist, and
-    nothing is created or touched.
+    nothing is created or touched; ``data/`` is only listed, and a missing or
+    unreadable one has no entries.
     """
+    data_dir = osp.join(_REPO_ROOT, 'data')
+    try:
+        entries = [osp.join(data_dir, name)
+                   for name in sorted(os.listdir(data_dir))]
+    except OSError:
+        entries = []
     readings = list(dict.fromkeys((osp.abspath(path), osp.realpath(path))))
-    for protected in (osp.join(_REPO_ROOT, 'data'), data_root,
+    for protected in (data_dir, *entries, data_root,
                       osp.join(data_root, 'annotations')):
         for root in dict.fromkeys(
                 (osp.abspath(protected), osp.realpath(protected))):
@@ -2317,8 +2331,8 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     parser.add_argument('--out-dir', default=None,
                         help='the output folder (default: '
                              '<dump-root>/center_boundary). It must not be '
-                             "inside the repo's data/ folder or the data "
-                             'root')
+                             "inside the repo's data/ folder (or what its "
+                             'links lead to) or the data root')
     parser.add_argument('--workers', type=int,
                         default=min(16, os.cpu_count() or 1),
                         help='worker processes (default: %(default)s)')

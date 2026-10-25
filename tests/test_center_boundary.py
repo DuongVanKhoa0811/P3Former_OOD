@@ -1643,6 +1643,11 @@ def _check_data_refusals(ds):
                         os.path.join(data_dir, '..', 'data', 'cb')):
                 refused(bad)
                 refused(bad, other)
+            # what a link in data/ leads to is data too, written as an absolute path: the tree and the paths in it (its parent, ssd, is
+            # allowed below)
+            for bad in (kitti, os.path.join(kitti, 'cb'), os.path.join(kitti, 'deep', 'cb')):
+                refused(bad)
+                refused(bad, other)
             # the data root, its annotation folder and the annotation tree it links to
             for bad in (data, os.path.join(data, 'cb'), os.path.join(data, 'annotations'), os.path.join(data, 'annotations', 'deep', 'cb'),
                         tree, os.path.join(tree, 'cb')):
@@ -1677,7 +1682,7 @@ def _check_data_refusals(ds):
                 os.symlink(ds['data_root'], link)
                 before = _tree(ds['data_root'])
                 targets = [data_dir, os.path.join(data_dir, 'cb'), os.path.join(data_dir, 'semantickitti', 'cb'),
-                           os.path.join(root, 'into_data', 'cb'), os.path.join(ds['data_root'], 'cb'),
+                           os.path.join(kitti, 'cb'), os.path.join(root, 'into_data', 'cb'), os.path.join(ds['data_root'], 'cb'),
                            os.path.join(ds['data_root'], 'annotations', 'cb'), os.path.join(link, 'cb')]
                 existed = [os.path.exists(target) for target in targets]
                 for target in targets:
@@ -1689,6 +1694,10 @@ def _check_data_refusals(ds):
                 with pytest.raises(ValueError, match='inside the data folder'):
                     CB.main(['--dump-root', inside, '--data-root', ds['data_root']])
                 assert not os.path.exists(inside)
+            # a checkout without a data/ folder has no entries to list, which is no error; data/ itself is still protected
+            CB._REPO_ROOT = os.path.join(root, 'norepo')
+            CB.ensure_outside_data(os.path.join(root, 'out'), other)
+            refused(os.path.join(root, 'norepo', 'data', 'cb'), other)
             assert _all_paths(root) == layout                                 # no call made, changed or removed anything
         finally:
             CB._REPO_ROOT = real_repo
@@ -1701,6 +1710,14 @@ def _check_data_refusals(ds):
             CB.ensure_outside_data(bad, ds['data_root'])
     for fine in (os.path.join(real_repo, 'data2', 'cb'), os.path.join(real_repo, 'work_dirs', 'x', 'center_boundary')):
         CB.ensure_outside_data(fine, ds['data_root'])
+    # What each entry of the real data/ leads to (on A, the SemanticKITTI tree under /mnt/ssd) is data too, as an absolute path.
+    for name in (os.listdir(real_data) if os.path.isdir(real_data) else []):
+        with pytest.raises(ValueError, match='inside the data folder'):
+            CB.ensure_outside_data(os.path.join(os.path.realpath(os.path.join(real_data, name)), 'cb'), os.path.join(real_data, 'dso'))
+    # The output disk is the target of no entry, so the real --out-dir and the work_dirs link that leads to it stay allowed.
+    for fine in ('/mnt/sandisk/khoadv/P3Former_OOD/p3former_2xb1_3x_dso_ood_dump/center_boundary',
+                 os.path.join(real_repo, 'work_dirs', 'p3former_2xb1_3x_dso_ood_dump', 'center_boundary')):
+        CB.ensure_outside_data(fine, os.path.join(real_data, 'dso'))
     assert CB._REPO_ROOT == real_repo
 
 
