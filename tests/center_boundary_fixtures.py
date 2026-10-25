@@ -16,6 +16,9 @@ real data.
   process.
 * ``analysed_dataset``: a dataset after the whole command line
   (``center_boundary.main``), built once per process.
+* ``plotted_dataset``: a copy of that analysed dataset after the figures and
+  ``summary.md`` were made (``plot_center_boundary.main``), built once per
+  process.
 
 The ground truth is derived here on its own, from the raw ids 17 and 28 and the
 ignore index 24, and the sweep folders, the dump folders and the pkl names are
@@ -27,6 +30,7 @@ import contextlib
 import io
 import os
 import pickle
+import shutil
 import tempfile
 from typing import Dict, Optional, Tuple
 
@@ -404,3 +408,40 @@ def analysed_dataset() -> Dict[str, object]:
             raise RuntimeError(f'center_boundary.main returned {code}')
         _ANALYSED.update(paths, cb_dir=cb_dir, stdout=printed.getvalue())
     return dict(_ANALYSED)
+
+
+_PLOTTED = {}
+
+
+def plotted_dataset() -> Dict[str, object]:
+    """A dataset after the plots have been drawn, built once per process.
+
+    It is ``analysed_dataset`` after ``plot_center_boundary.main`` ran once on
+    its output folder, with one difference: ``main`` runs on a copy of that
+    folder. The result has the paths of ``make_dataset`` and ``cb_dir``, the
+    copy, which holds the analysis outputs plus ``plots/`` and ``summary.md``.
+    The analysed folder itself stays as ``center_boundary.main`` left it,
+    because a test of that command line lists its files, and a test file that
+    runs earlier in the same process must not add ``plots/`` to them. The copy
+    lives in a temporary directory that is removed when the process exits. The
+    lines that ``main`` printed are kept in ``plot_stdout``, so that a test run
+    prints nothing. Tests must not change anything in it, and copy what they
+    want to damage.
+
+    It imports ``plot_center_boundary`` when it is called, so a test file has
+    to have ``tools/center_boundary`` on ``sys.path``.
+    """
+    if not _PLOTTED:
+        import plot_center_boundary as PB
+        analysed = analysed_dataset()
+        tmp = tempfile.TemporaryDirectory(prefix='center_boundary_plotted_')
+        atexit.register(tmp.cleanup)
+        cb_dir = os.path.join(tmp.name, 'center_boundary')
+        shutil.copytree(analysed['cb_dir'], cb_dir)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code = PB.main([cb_dir])
+        if code != 0:
+            raise RuntimeError(f'plot_center_boundary.main returned {code}')
+        _PLOTTED.update(analysed, cb_dir=cb_dir, plot_stdout=printed.getvalue())
+    return dict(_PLOTTED)
