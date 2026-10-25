@@ -52,12 +52,14 @@ steps read:
 * ``frame_histogram`` counts the valid points of such a frame in the fine
   bins, by label and distance band, and counts the Energy values that fall
   outside their bins;
-* ``accumulate`` runs both for every block in a pool of worker processes and
-  collects the histograms per block (by region) and per set (by band), with
-  the counts of every frame. A worker that dies (killed for lack of memory,
-  or a crash) raises ``BrokenProcessPool`` in the parent, and any other error
-  of a frame names the frame. After an error the blocks not yet started are
-  cancelled, and the error is raised once the blocks already running have
+* ``accumulate`` runs both for every block in a pool of forked worker
+  processes (``_pool``, which the bootstrap of ``summarise`` and
+  ``write_sidecars`` use too) and collects the histograms per block (by
+  region) and per set (by band), with the counts of every frame. A worker that
+  dies (killed for lack of memory, or a crash) raises ``BrokenProcessPool`` in
+  the parent, and any other error of a frame names the frame. After an error
+  the blocks not yet started are cancelled, the error is named through
+  ``progress`` at once, and it is raised once the blocks already running have
   finished;
 * ``save_hist`` and ``load_hist`` keep that result as ``hist.npz``.
 
@@ -84,8 +86,10 @@ thresholds:
 * ``largest_ood_object`` and ``closeup_window`` find the object that a
   sample's close-up views are centred on, and the window around it;
 * ``outcome_codes`` says which points a prediction view got right or wrong
-  (true or false positive or negative), ``prediction_views`` and
-  ``view_names`` name the views, and ``sidecar_name`` names a sample's file;
+  (true or false positive or negative), ``prediction_views`` names the 1 + S
+  views that have an outcome (the sidecar's ``prediction_views``),
+  ``view_names`` the 3 + S PLY files of a frame, and ``sidecar_name`` names a
+  sample's file;
 * ``write_sidecars`` writes ``samples/<rank>_<sequence>_<frame>.npz`` for
   every sample: the points, labels, distances, regions, scores and the outcome
   of every prediction view, which the PLY files and the website draw from. It
@@ -99,6 +103,8 @@ import os
 for _name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ.setdefault(_name, '1')
 
+import contextlib  # noqa: E402
+import multiprocessing  # noqa: E402
 import os.path as osp  # noqa: E402
 import pickle  # noqa: E402
 import sys  # noqa: E402
@@ -186,10 +192,11 @@ _TABLE_FORMATS = dict(
 PREVIEW_FRAMES = ('(2024-04-29) One-North Route 2 Day/00000570',
                   '(2026-02-04) Cetran Run AM/00001441')
 MEDIAN_MIN_OOD = 1000
-# A sample's close-up window is centred on its largest OOD object, the OOD
-# points that chain together at less than OBJECT_RADIUS metres. Its half-size
-# is at least MIN_HALF, and HALF_PAD more than half the object's horizontal
-# extent.
+# A sample's close-up window is centred on its largest OOD object: OOD points
+# are joined when they are at most OBJECT_RADIUS metres apart (a pair exactly
+# that far apart is joined), and an object is a chain of joined points. The
+# window's half-size is at least MIN_HALF, and HALF_PAD more than half the
+# object's horizontal extent.
 OBJECT_RADIUS = 0.6
 MIN_HALF = 8.0
 HALF_PAD = 2.0
@@ -258,7 +265,11 @@ def check_alignment(dump: Mapping[str, np.ndarray], ply: np.ndarray,
     * ``mapped``: it equals the label map applied to the PLY's semantic ids;
     * ``ood``: it equals "the semantic id is 17 or 28";
     * ``valid``: it equals ``(mapped != 24) | ood``;
-    * ``lidar_path``: it names the same file as ``ply_path``.
+    * ``lidar_path``: it names the same file as ``ply_path``. The two are
+      compared by real path (``os.path.realpath``), not by spelling, so a
+      relative and an absolute path to one file agree, and so do a symlink and
+      its target. A relative path is read from the working directory, which is
+      the repo root as everywhere in this tool.
     """
     arrays = {k: dump[k] for k in ('logits', 'ood', 'valid', 'mapped')}
     n = len(ply)
@@ -282,7 +293,7 @@ def check_alignment(dump: Mapping[str, np.ndarray], ply: np.ndarray,
     _require_same(sample_id, 'valid', valid, (mapped != IGNORE_INDEX) | ood,
                   "'not ignored, or OOD'")
     dump_path = str(dump['lidar_path'])
-    if osp.normpath(dump_path) != osp.normpath(ply_path):
+    if osp.realpath(dump_path) != osp.realpath(ply_path):
         raise AlignmentError(
             f"{sample_id}: lidar_path differs, the dump has '{dump_path}' "
             f"and the info pkl has '{ply_path}'")
@@ -645,7 +656,10 @@ def analyse_frame(frame: Dict, lut: np.ndarray,
 
     It keeps no state, so a pool worker and any other caller can use it.
     """
-    with np.load(frame['npz']) as npz:
+    # The file is opened here, not by np.load(path): numpy 1.24 gives its own
+    # handle to NpzFile before zipfile checks the file, so a truncated npz
+    # would leave that handle open.
+    with open(frame['npz'], 'rb') as fh, np.load(fh) as npz:
         dump = {key: npz[key] for key in npz.files}
     ply = read_dso_ply(frame['ply'])
     check_alignment(dump, ply, lut, frame['ply'], frame['sample_id'])
@@ -707,6 +721,33 @@ def _frame_counts(data: Dict[str, np.ndarray]) -> Tuple[int, ...]:
 
 
 # -------------------------------------------------------------- accumulate
+def _pool(workers: int, initializer: Callable,
+          initargs: Tuple) -> ProcessPoolExecutor:
+    """A pool of ``workers`` forked processes, for a ``with`` statement.
+
+    Every worker calls ``initializer(*initargs)`` when it starts. It is the one
+    place that makes a pool (``accumulate``, the bootstrap of ``summarise`` and
+    ``write_sidecars`` all use it). The workers are forked, never spawned, and
+    the start method is named here rather than left to the platform's default:
+    they rely on what the parent holds at that moment (the modules imported at
+    the top, ``initargs``, and the fine edges that ``score_axis`` has cached),
+    which a fork shares without copying and a spawned process would have to
+    import or receive pickled.
+
+    Leaving the ``with`` block, with an error or without, waits for the tasks
+    that are running (``shutdown(wait=True)``). It never terminates a worker:
+    one halfway through sending its result would leave the executor, which
+    still reads results, waiting for the rest of that message for ever (this
+    process holds the write end of the pipe, so no end of file comes). A
+    caller that wants an error to stop the tasks that have not started must
+    cancel their futures before it leaves the block, since the wait also runs
+    them; ``Executor.map`` cancels its own when one result raises.
+    """
+    return ProcessPoolExecutor(
+        workers, mp_context=multiprocessing.get_context('fork'),
+        initializer=initializer, initargs=initargs)
+
+
 _WORKER = {}  # what a process needs for a block: lut, masks and axis
 
 
@@ -797,6 +838,11 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
     parent calls ``progress`` (``print_progress`` by default, ``None`` for
     silence) with a line like ``block 12/73 (test, <sequence>, 50 frames)
     done: 600/3605 frames, 412 s``, where 12 counts the blocks done so far.
+    With ``workers`` above 1, an error also makes the parent call ``progress``
+    with ``error: <message>; waiting for the running blocks``, before it
+    waits. The message of a frame's error starts with the frame's sample id,
+    so a log names the failing frame at once and not minutes later, when the
+    traceback appears. The exception itself is raised unchanged.
 
     The result is a dict with the arrays below. Strings are numpy unicode
     arrays, so that the result is the same as ``load_hist`` gives back after
@@ -863,18 +909,24 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
     frame_seconds = np.zeros(len(frames), dtype=np.float64)
 
     start = time.perf_counter()
-    executor = None
+    # The clean-up for the end of the work, with an error or without: the pool
+    # (entered below, when there is one) waits for the blocks that are running,
+    # and then _WORKER is cleared. It is closed in the finally clause, after
+    # the except clause has cancelled the blocks that have not started. A with
+    # statement around the loop would wait before that cancel, and so would
+    # run every block that is left.
+    cleanup = contextlib.ExitStack()
     futures = set()
     try:
+        cleanup.callback(_WORKER.clear)
         if workers == 1:
             _init_worker(lut, masks, axis)
             results = map(_run_block, tasks)
         else:
             # Forked after the imports at the top, so the workers share those
             # pages, and after score_axis has built the cached fine edges.
-            executor = ProcessPoolExecutor(
-                min(workers, n_blocks), initializer=_init_worker,
-                initargs=(lut, masks, axis))
+            executor = cleanup.enter_context(_pool(
+                min(workers, n_blocks), _init_worker, (lut, masks, axis)))
             futures = {executor.submit(_run_block, task) for task in tasks}
             results = _collect(futures)
         done_blocks = done_frames = 0
@@ -900,20 +952,21 @@ def accumulate(frames: List[Dict], splits: List[Dict], workers: int,
                     f'{block_sequence[block]}, {len(stats)} frames) done: '
                     f'{done_frames}/{len(frames)} frames, '
                     f'{time.perf_counter() - start:.0f} s')
-    except BaseException:
+    except BaseException as exc:
         # Cancel the blocks that have not started. The running ones are left
-        # to finish, and their workers must not be killed: one may be halfway
-        # through sending its result, and the executor's thread, which still
-        # reads results, would wait for the rest of that message for ever (this
-        # process holds the write end of the pipe, so no end of file comes).
-        # The finally clause waits for the running blocks instead.
+        # to finish, and their workers must not be killed (see _pool). The
+        # finally clause waits for the running blocks instead.
         for future in futures:
             future.cancel()
+        if workers > 1 and progress is not None:
+            # Name the error now: the traceback appears only when the running
+            # blocks are done, minutes later at the real speed. The message of
+            # a frame's error starts with the frame's sample id.
+            reason = ' '.join(str(exc).split()) or type(exc).__name__
+            progress(f'error: {reason}; waiting for the running blocks')
         raise
     finally:
-        _WORKER.clear()
-        if executor is not None:
-            executor.shutdown(wait=True)
+        cleanup.close()
 
     return dict(
         score_names=np.array(axis['names']),
@@ -1036,13 +1089,16 @@ def _bootstrap_deltas(block_hist: np.ndarray, weights: np.ndarray,
     A row of the result depends on its row of the weights alone, so the rows
     can go to ``workers`` processes in consecutive chunks, and the result is
     the same for every ``workers``. The processes are forked, so they read
-    ``block_hist`` where the parent has it.
+    ``block_hist`` where the parent has it. ``S.bootstrap_deltas`` works on a
+    float64 copy of it (about 0.8 GB for Test + Cetran), which each process
+    would otherwise make for itself; so the parent makes that copy once before
+    the fork, and ``S.bootstrap_deltas`` finds nothing left to convert.
     """
     n_chunks = min(workers, len(weights))
     if n_chunks <= 1:
         return S.bootstrap_deltas(block_hist, weights, axis, cuts)
-    with ProcessPoolExecutor(n_chunks, initializer=_init_bootstrap,
-                             initargs=(block_hist, axis, cuts)) as pool:
+    block_hist = np.ascontiguousarray(block_hist, dtype=np.float64)
+    with _pool(n_chunks, _init_bootstrap, (block_hist, axis, cuts)) as pool:
         chunks = pool.map(_bootstrap_chunk, np.array_split(weights, n_chunks))
         return np.concatenate(list(chunks))
 
@@ -1107,8 +1163,10 @@ def summarise(acc: Dict, splits: List[Dict], out_dir: str,
     depend on it. The three files are written once everything is computed, so
     a call that fails while computing leaves none. A missing ``out_dir`` raises
     ``FileNotFoundError``, before anything is computed. An ``n_resamples`` or
-    ``workers`` below 1, or histograms made for other scores than these
-    splits give, raise ``ValueError``.
+    ``workers`` below 1, histograms made for other scores than these splits
+    give, and histograms made with other fine bins (a last axis of
+    ``block_hist`` or ``band_hist`` that is not the length of the score axis,
+    which would slice the scores wrongly) raise ``ValueError``.
 
     Returns a dict with
 
@@ -1136,6 +1194,13 @@ def summarise(acc: Dict, splits: List[Dict], out_dir: str,
     if have != names:
         raise ValueError(f'the histograms were made for the scores {have}, '
                          f'but these splits give the scores {names}')
+    n_bins = int(offsets[-1])
+    for key in ('block_hist', 'band_hist'):
+        if acc[key].shape[-1] != n_bins:
+            raise ValueError(
+                f'{key} has {acc[key].shape[-1]} bins on its last axis, but '
+                f'these scores have {n_bins}: the histograms were made with '
+                'other fine bins')
     hists = set_hists(acc)
 
     cuts, tau_index, tau, measured, metric_rows = {}, {}, {}, {}, []
@@ -1319,10 +1384,21 @@ def largest_ood_object(xyz: np.ndarray,
 
     OOD points carry one dummy instance id per class per frame, so objects are
     told apart by distance: two points are joined when they are at most
-    ``radius`` metres apart in 3D, and an object is a connected component of
-    that graph. Of two objects with as many points, the one with the lower
+    ``radius`` metres apart in 3D (a pair exactly ``radius`` apart is joined,
+    as ``cKDTree.query_pairs`` has it), and an object is a connected component
+    of that graph. Of two objects with as many points, the one with the lower
     component label wins, which is the one that holds the earlier point.
     No points raises ``ValueError``.
+
+    **Memory.** It holds every pair of points within ``radius`` at once, so it
+    needs memory in proportion to the number of such pairs, about 50 bytes per
+    pair (52 measured): 16 for the int64 index pairs that ``query_pairs``
+    returns, and the rest for the sparse graph built from them, which
+    ``connected_components`` copies as float64 and again transposed. The number
+    of pairs grows with the square of the local point density, not with the
+    number of points: the heaviest real sample (70,723 OOD points, 115.6 M
+    pairs) took about 7.3 GB at the peak of the whole process, with the 1.3 GB
+    of the imports, and 10 s.
     """
     n = len(xyz)
     if n == 0:
@@ -1433,7 +1509,7 @@ def _sidecar_arrays(sample: Dict, frame: Dict, lut: np.ndarray,
         label=labels, d=data['d'], region=data['region'],
         outcome=outcome, scores=scores,
         score_names=np.array(axis['names']),
-        view_names=np.array(prediction_views(axis['names'][2:])),
+        prediction_views=np.array(prediction_views(axis['names'][2:])),
         tau95=tau95, window=np.array(window, dtype=np.float64),
         rank=np.int64(sample['rank']), set=sample['set'],
         sequence=sample['sequence'], frame_id=sample['frame_id'],
@@ -1490,9 +1566,11 @@ def write_sidecars(samples: Sequence[Dict], frames: Sequence[Dict],
     * ``scores``, float32 [2 + S, N], in score order (``score_names``): u,
       Energy, then g of each split. u and g are stored as log10 of at least
       ``LOG_FLOOR``, computed in float64, and Energy as it is;
-    * ``score_names`` and ``view_names`` (the prediction views), and ``tau95``
-      (float64 [1 + S]), the threshold of each prediction view: the lower edge
-      of its tau95 bin;
+    * ``score_names`` (the 2 + S rows of ``scores``), ``prediction_views`` (the
+      1 + S rows of ``outcome``, flat MSP and then the splits: the output of
+      ``prediction_views``, not the longer ``view_names`` of the PLY files) and
+      ``tau95`` (float64 [1 + S]), the threshold of each prediction view: the
+      lower edge of its tau95 bin;
     * ``window`` (float64 [3]), ``(cx, cy, h)`` of the close-up window around
       the largest OOD object;
     * ``rank``, ``set``, ``sequence``, ``frame_id``, ``sample_id``, ``pick``
@@ -1501,12 +1579,15 @@ def write_sidecars(samples: Sequence[Dict], frames: Sequence[Dict],
     The work of a sample is independent of the others, so ``workers`` processes
     share it, and the files do not depend on ``workers``. An unknown sample, a
     ``tau_index`` that does not fit the splits and two samples with one file
-    name raise ``ValueError`` before anything is written. A frame that does not
-    line up with its PLY raises ``AlignmentError``. A frame with no OOD point,
-    or with another number than the sample's ``n_ood``, raises ``SampleError``.
-    Any other error of a frame raises a ``RuntimeError`` that names it. After
-    an error the samples not yet started are cancelled, and the error is
-    raised once the running ones have finished.
+    name raise ``ValueError``, and a sample with no OOD point (``n_ood`` under
+    1) raises ``SampleError``; all four are refused before anything is
+    written, the ``samples/`` folder included. A frame that does not line up
+    with its PLY raises ``AlignmentError``. A frame with another number of OOD
+    points than the sample's ``n_ood`` (a row from another run), or with none,
+    raises ``SampleError``. Any other error of a frame raises a
+    ``RuntimeError`` that names it. After an error the samples not yet started
+    are cancelled, and the error is raised once the running ones have
+    finished.
     """
     if workers < 1:
         raise ValueError(f'workers must be at least 1, got {workers}')
@@ -1529,6 +1610,13 @@ def write_sidecars(samples: Sequence[Dict], frames: Sequence[Dict],
             raise ValueError(
                 f"sample {sample['sample_id']} ({sample['set']}) is not one "
                 'of the frames')
+        # refused here, not only from the frame (``_sidecar_arrays``), whose
+        # check comes after the sidecars before this sample were written
+        if sample['n_ood'] < 1:
+            raise SampleError(
+                f"{sample['sample_id']}: the sample has no OOD point (n_ood "
+                f"= {sample['n_ood']}), so there is no object to centre the "
+                'close-up window on')
     for name in sorted(set(names)):
         if names.count(name) > 1:
             raise ValueError(
@@ -1540,17 +1628,13 @@ def write_sidecars(samples: Sequence[Dict], frames: Sequence[Dict],
               tau_index[sample['set']], osp.join(samples_dir, name))
              for sample, name in zip(samples, names)]
     masks, lut = split_masks(splits), label_lut()
-    executor = None
+    n_workers = min(workers, len(tasks))
     try:
-        if min(workers, len(tasks)) <= 1:
+        if n_workers <= 1:
             _init_worker(lut, masks, axis)
             return list(map(_sidecar_task, tasks))
-        executor = ProcessPoolExecutor(
-            min(workers, len(tasks)), initializer=_init_worker,
-            initargs=(lut, masks, axis))
-        # map cancels the samples that have not started when one fails
-        return list(executor.map(_sidecar_task, tasks))
+        with _pool(n_workers, _init_worker, (lut, masks, axis)) as executor:
+            # map cancels the samples that have not started when one fails
+            return list(executor.map(_sidecar_task, tasks))
     finally:
         _WORKER.clear()
-        if executor is not None:
-            executor.shutdown(wait=True)

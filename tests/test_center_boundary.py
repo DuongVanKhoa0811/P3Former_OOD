@@ -25,6 +25,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 import zipfile
 from concurrent.futures.process import BrokenProcessPool
 
@@ -85,6 +86,19 @@ def test_check_alignment_raises_on_each_mismatch():
     CB.check_alignment(dump, ply, lut, 'x/a.ply', 'seq/00000001')
     # the real dumps store lidar_path as a 0-d string array, and its spelling may differ from the pkl's
     CB.check_alignment(dict(dump, lidar_path=np.array('./x//a.ply')), ply, lut, 'x/a.ply', 'seq/00000001')
+    # the files are compared by real path, not by spelling: an absolute --data-root works against a dump that stores
+    # the relative path (and the other way round), and a symlink names the same file as its target
+    absolute = os.path.abspath('x/a.ply')
+    CB.check_alignment(dump, ply, lut, absolute, 'seq/00000001')
+    CB.check_alignment(dict(dump, lidar_path=np.array(absolute)), ply, lut, 'x/a.ply', 'seq/00000001')
+    with tempfile.TemporaryDirectory() as tmp:
+        os.mkdir(os.path.join(tmp, 'real'))
+        os.symlink(os.path.join(tmp, 'real'), os.path.join(tmp, 'link'))
+        CB.check_alignment(dict(dump, lidar_path=os.path.join(tmp, 'link', 'a.ply')), ply, lut,
+                           os.path.join(tmp, 'real', 'a.ply'), 'seq/00000001')
+        with pytest.raises(CB.AlignmentError, match='lidar_path'):         # another file in the same folder still differs
+            CB.check_alignment(dict(dump, lidar_path=os.path.join(tmp, 'link', 'b.ply')), ply, lut,
+                               os.path.join(tmp, 'real', 'a.ply'), 'seq/00000001')
     mutations = (
         ('points', lambda d: d.update(logits=d['logits'][1:], mapped=d['mapped'][1:])),
         ('logits', lambda d: d['logits'].__setitem__((0, 0), np.nan)),
@@ -454,17 +468,62 @@ def test_alignment_failure_is_fatal():
         data['mapped'][0] = (data['mapped'][0] + 1) % 24
         np.savez(npz, **data)
         frames = CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'])
-        with pytest.raises(CB.AlignmentError, match='Seq C/00000003'):
-            CB.accumulate(frames, ds['splits'], workers=2)
+        recorder = _Recorder()
+        with contextlib.redirect_stdout(recorder):                 # the default progress prints the error line too
+            with pytest.raises(CB.AlignmentError, match='Seq C/00000003'):
+                CB.accumulate(frames, ds['splits'], workers=2)
+        assert recorder.text.splitlines()[-1].startswith('error: ') and recorder.flushed >= 1
+
+        # The error is named through progress at once, while the other blocks still run, not after the parent has waited for
+        # them. Test's frame 5 stays in its block until the parent has printed the error line: if the line came only after
+        # the wait, the frame would time out (leaving a marker) instead of being released by it.
+        lines, release, timed_out = [], os.path.join(tmp, 'release'), os.path.join(tmp, 'timed_out')
+        real_analyse_frame = CB.analyse_frame
+
+        def hold_frame_5(frame, lut, masks):                       # the forked workers inherit the patched function
+            if frame['sample_id'] == '(2024-01-01) Seq A/00000005':
+                for _ in range(1000):                              # up to 20 s, only a failing run waits that long
+                    if os.path.exists(release):
+                        break
+                    time.sleep(0.02)
+                else:
+                    open(timed_out, 'w').close()
+            return real_analyse_frame(frame, lut, masks)
+
+        def release_on_error(line):
+            lines.append(line)
+            if line.startswith('error'):
+                open(release, 'w').close()
+        CB.analyse_frame = hold_frame_5
+        try:
+            with pytest.raises(CB.AlignmentError, match='Seq C/00000003') as error:
+                CB.accumulate(frames, ds['splits'], workers=2, progress=release_on_error)
+        finally:
+            CB.analyse_frame = real_analyse_frame
+        assert os.path.exists(release) and not os.path.exists(timed_out)
+        errors = [line for line in lines if line.startswith('error')]
+        assert errors == [lines[-1]] and 'Seq C/00000003' in errors[0] and errors[0].endswith('; waiting for the running blocks')
+        assert errors[0] == 'error: ' + str(error.value) + '; waiting for the running blocks'    # the exception is unchanged
 
         # --- beyond the brief: in-process too, and a dump that lost a frame ---
+        lines = []
         with pytest.raises(CB.AlignmentError, match='Seq C/00000003'):
-            CB.accumulate(frames, ds['splits'], workers=1, progress=None)
+            CB.accumulate(frames, ds['splits'], workers=1, progress=lines.append)
+        assert not any(line.startswith('error') for line in lines)         # in this process nothing runs on, so nothing is waited for
         # any other error of a frame names the frame and its file, in the pool and in process (a damaged file's own message names neither)
         with open(npz, 'rb') as fh:
             whole = fh.read()
         with open(npz, 'wb') as fh:
             fh.write(whole[:len(whole) // 2])
+        # A truncated npz leaves no file open: numpy 1.24 hands its own handle to NpzFile before zipfile rejects the file, so
+        # np.load(path) leaks it, for as long as the error and its traceback (the frames of np.load) live, as a worker's does.
+        if os.path.isdir('/proc/self/fd'):
+            lut, masks = CB.label_lut(), CB.split_masks(ds['splits'])
+            damaged = next(f for f in frames if f['sample_id'] == '(2026-01-01) Seq C/00000003')
+            before = len(os.listdir('/proc/self/fd'))
+            with pytest.raises(zipfile.BadZipFile) as error:
+                CB.analyse_frame(damaged, lut, masks)
+            assert len(os.listdir('/proc/self/fd')) == before, f'analyse_frame left the npz open: {error.value}'
         # An error stops no worker: one killed halfway through sending its result would leave the executor, which still
         # reads results, waiting for the rest of the message for ever. The running blocks are left to finish.
         terminated, real_terminate = [], mp_process.BaseProcess.terminate
@@ -477,6 +536,9 @@ def test_alignment_failure_is_fatal():
         finally:
             mp_process.BaseProcess.terminate = real_terminate
         assert terminated == []
+        # every pool is forked, whatever the platform's default start method: the workers use the parent's imports and arrays
+        with CB._pool(1, lambda: None, ()) as pool:
+            assert pool._mp_context.get_start_method() == 'fork'
         os.remove(sorted(glob.glob(os.path.join(tmp, 'dump', 'logits_test', '*.npz')))[-1])
         with pytest.raises(ValueError, match='logits_test'):
             CB.list_frames(os.path.join(tmp, 'dump'), ds['data_root'])
@@ -705,9 +767,20 @@ def test_summarise_tables():
         assert counts == dict(supports=2, contradicts=1, mixed=0)                              # s9.10 has the boundary better
         assert out['headline'] == dict(counts, **{'flat-msp': verdict[0]['verdict'], 'flat-energy': verdict[1]['verdict']})
 
-        # the same files with the resamples shared among two processes
+        # The same files with the resamples shared among two processes. The parent converts the blocks to float64 once, before
+        # the fork: each worker reads those pages, and S.bootstrap_deltas has nothing to convert, since its argument is the very
+        # array that np.ascontiguousarray(..., dtype=float64) returns (the forked workers inherit the patched function).
+        real_bootstrap_deltas = S.bootstrap_deltas
+
+        def float64_bootstrap_deltas(block_hist, *args):
+            assert block_hist.dtype == np.float64 and np.ascontiguousarray(block_hist, dtype=np.float64) is block_hist
+            return real_bootstrap_deltas(block_hist, *args)
         with tempfile.TemporaryDirectory() as shared:
-            shared_out = CB.summarise(acc, splits, shared, n_resamples=50, workers=2)
+            S.bootstrap_deltas = float64_bootstrap_deltas
+            try:
+                shared_out = CB.summarise(acc, splits, shared, n_resamples=50, workers=2)
+            finally:
+                S.bootstrap_deltas = real_bootstrap_deltas
             for table in ('metrics.tsv', 'bootstrap.tsv', 'verdict.tsv'):
                 with open(os.path.join(tmp, table), 'rb') as f1, open(os.path.join(shared, table), 'rb') as f2:
                     assert f1.read() == f2.read(), table
@@ -719,6 +792,9 @@ def test_summarise_tables():
         with tempfile.TemporaryDirectory() as empty:
             for message, kwargs in (('set cetran has .* 0 OOD', dict(acc=bare, splits=splits)),
                                     ('scores', dict(acc=acc, splits=splits[:2])),                  # made for other splits
+                                    # made with other fine bins: the last axis is one bin short, and the slices would be wrong
+                                    ('block_hist has .* bins', dict(acc=dict(acc, block_hist=acc['block_hist'][..., :-1]), splits=splits)),
+                                    ('band_hist has .* bins', dict(acc=dict(acc, band_hist=acc['band_hist'][..., :-1]), splits=splits)),
                                     ('n_resamples', dict(acc=acc, splits=splits, n_resamples=0)),
                                     ('workers', dict(acc=acc, splits=splits, workers=0))):
                 with pytest.raises(ValueError, match=message):
@@ -875,6 +951,9 @@ def test_largest_object_and_window():
     assert CB.largest_ood_object(line, radius=0.2).tolist() == [0]                   # nothing joins: the first point alone
     gap = np.array([[0, 0, 0], [0.59, 0, 0], [1.3, 0, 0], [1.88, 0, 0], [2.4, 0, 0]], np.float32)   # gaps 0.59, 0.71, 0.58, 0.52
     assert CB.largest_ood_object(gap).tolist() == [2, 3, 4]                          # 0.6 m is the default: 0.71 splits the object
+    pair = np.array([[0, 0, 0], [0.5, 0, 0]], np.float32)                            # exactly 0.5 m apart, in float32 and float64
+    assert CB.largest_ood_object(pair, radius=0.5).tolist() == [0, 1]                # "at most" the radius: this pair is joined
+    assert CB.largest_ood_object(pair, radius=0.49).tolist() == [0]
     assert CB.largest_ood_object(np.zeros((1, 3), np.float32)).tolist() == [0]
     with pytest.raises(ValueError, match='no points'):
         CB.largest_ood_object(np.zeros((0, 3), np.float32))
@@ -915,7 +994,7 @@ def _frame_of(frames, sample):
 def _check_every_sidecar(ds, out, samples, paths):
     """Every key, view and score of every sidecar against the primitives, and the metadata of the sample."""
     names = [s['name'] for s in ds['splits']]
-    keys = {'xyz', 'label', 'd', 'region', 'outcome', 'scores', 'score_names', 'view_names', 'tau95', 'window',
+    keys = {'xyz', 'label', 'd', 'region', 'outcome', 'scores', 'score_names', 'prediction_views', 'tau95', 'window',
             'rank', 'set', 'sequence', 'frame_id', 'sample_id', 'pick', 'lidar_path'}
     kinds, masks, n_views = ['u', 'energy'] + ['g'] * len(names), CB.split_masks(ds['splits']), 1 + len(names)
     with zipfile.ZipFile(paths[0]) as z:                          # np.savez_compressed
@@ -932,7 +1011,8 @@ def _check_every_sidecar(ds, out, samples, paths):
             assert sc['xyz'].shape == (n, 3) and sc['scores'].shape == (2 + len(names), n) and sc['outcome'].shape == (n_views, n)
             assert sc['tau95'].shape == (n_views,) and sc['window'].shape == (3,)
             assert list(sc['score_names']) == ['flat-msp', 'flat-energy'] + names     # the rows of scores
-            assert list(sc['view_names']) == CB.prediction_views(names)               # the rows of outcome and tau95
+            assert list(sc['prediction_views']) == CB.prediction_views(names)         # the rows of outcome and tau95: 1 + S views,
+            assert len(sc['prediction_views']) == n_views == len(CB.view_names(names)) - 2   # not the 2 + (1 + S) names of the PLY files
             assert (int(sc['rank']), str(sc['set']), str(sc['sequence']), str(sc['frame_id']), str(sc['sample_id']),
                     str(sc['pick']), str(sc['lidar_path'])) == (sample['rank'], frame['set'], frame['sequence'],
                                                                 frame['frame_id'], frame['sample_id'], sample['pick'], frame['ply'])
@@ -1038,6 +1118,13 @@ def _check_sidecar_refusals_and_errors(ds, out, samples, tmp):
             with pytest.raises(ValueError, match=message):
                 sidecars(**kwargs)
         assert not any(files for _, _, files in os.walk(empty))
+        # a sample without OOD points is refused up front, so that the good sample before it is not written either, and
+        # no samples/ folder is made (the stale-row refusals above come from the frame, after the folder exists)
+        with tempfile.TemporaryDirectory() as fresh:
+            for workers in (1, 2):
+                with pytest.raises(CB.SampleError, match=r'Seq A/00000000.*no OOD'):
+                    sidecars(samples=[pick, no_ood], where=fresh, workers=workers)
+                assert os.listdir(fresh) == []
         with pytest.raises(FileNotFoundError):                                      # like summarise, before any work
             sidecars(where=os.path.join(tmp, 'nowhere'))
         assert sidecars(samples=[]) == []
@@ -1106,6 +1193,34 @@ def test_sidecars():
         assert sorted(os.listdir(os.path.join(tmp, 'samples'))) == sorted(os.path.basename(p) for p in paths)   # no temporary file
         assert all(p == os.path.join(tmp, 'samples', CB.sidecar_name(s) + '.npz') for p, s in zip(paths, samples))
         _check_every_sidecar(ds, out, samples, paths)
+        # The window is the largest OOD object's, not the union of them. Every fixture frame has a single OOD blob, so a
+        # window over all the OOD points passes the checks above. Here the 300-point car near (6, 3) is made OOD too, a second
+        # object 5.8 m from the blob at (12, -4) that has more points than the car: the window must stay on the blob.
+        real_analyse_frame = CB.analyse_frame
+
+        def car_is_ood(frame, lut, masks):
+            data = real_analyse_frame(frame, lut, masks)
+            car = data['labels'] == 0                              # the fixture's only train id 0
+            assert car.sum() == 300
+            data['labels'] = np.where(car, np.uint8(CB.OOD_LABEL), data['labels'])
+            data['d'] = CB.edge_distance(data['xyz'], data['labels'])
+            data['region'], data['band'] = CB.regions_and_bands(data['d'])
+            return data
+        CB.analyse_frame = car_is_ood
+        try:
+            with tempfile.TemporaryDirectory() as two:
+                two_objects = dict(samples[0], n_ood=samples[0]['n_ood'] + 300)
+                assert samples[0]['n_ood'] > 300
+                path, = CB.write_sidecars([two_objects], ds['frames'], ds['splits'], out['tau_index'], two)
+                with np.load(path) as sc:
+                    ood = sc['label'] == CB.OOD_LABEL
+                    assert ood.sum() == two_objects['n_ood']
+                    cx, cy, h = sc['window']
+                    union = CB.closeup_window(sc['xyz'][ood])
+                    assert abs(cx - 12) < 0.5 and abs(cy + 4) < 0.5 and h == 8.0       # the blob ...
+                    assert abs(union[0] - 12) > 2 and abs(union[1] + 4) > 2            # ... not the union, which is centred elsewhere
+        finally:
+            CB.analyse_frame = real_analyse_frame
         _check_sidecar_thresholds_floor_and_pool(ds, out, samples, paths, tmp)
         _check_sidecar_refusals_and_errors(ds, out, samples, tmp)
     print('test_sidecars passed')
