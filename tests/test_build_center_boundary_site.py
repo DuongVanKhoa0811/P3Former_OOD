@@ -45,6 +45,29 @@ _GOLDEN_CLS = np.array([0, 2, 4], np.uint8)
 _GOLDEN_OUT2 = np.array([[0, 1, 3], [0, 2, 3], [0, 3, 3], [0, 0, 3], [0, 3, 1]], np.uint8)  # [V, n]
 
 
+# Keydown events and what the page's hotkey() makes of them: (the event's fields, the command or None). ``altGraph`` is
+# getModifierState('AltGraph'), ``noState`` an event without getModifierState.
+_KEY_EVENTS = [
+    (dict(key='n', code='KeyN'), 'next-colouring'), (dict(key='N', code='KeyN', shiftKey=True), 'next-colouring'),
+    (dict(key='p', code='KeyP'), 'previous-colouring'), (dict(key='P', code='KeyP', shiftKey=True), 'previous-colouring'),
+    (dict(key=']', code='BracketRight'), 'next-frame'), (dict(key='[', code='BracketLeft'), 'previous-frame'),
+    (dict(key='Escape', code='Escape'), 'close'),
+    # where [ and ] need AltGr (Windows reports Ctrl+Alt; German layout: AltGr+9 and AltGr+8) or Option (macOS: Option+6, Option+5)
+    (dict(key=']', code='Digit9', ctrlKey=True, altKey=True, altGraph=True), 'next-frame'),
+    (dict(key='[', code='Digit8', ctrlKey=True, altKey=True, altGraph=True), 'previous-frame'),
+    (dict(key=']', code='Digit6', altKey=True), 'next-frame'), (dict(key='[', code='Digit5', altKey=True), 'previous-frame'),
+    # the key at the place of ] and [ of a US keyboard, whatever it types (German layout: + and ü)
+    (dict(key='+', code='BracketRight'), 'next-frame'), (dict(key='ü', code='BracketLeft'), 'previous-frame'),
+    # Ctrl and Cmd (Cmd+[ and Cmd+] are Back and Forward on a Mac) belong to the browser, and so does Ctrl+Alt that is no AltGr
+    (dict(key='n', code='KeyN', ctrlKey=True), None), (dict(key=']', code='BracketRight', metaKey=True), None),
+    (dict(key='[', code='BracketLeft', metaKey=True), None), (dict(key='[', code='BracketLeft', ctrlKey=True), None),
+    (dict(key='[', code='Digit8', ctrlKey=True, altKey=True), None),
+    (dict(key='[', code='Digit8', ctrlKey=True, altKey=True, noState=True), None),
+    (dict(key='Escape', code='Escape', ctrlKey=True), None),
+    (dict(key='x', code='KeyX'), None), (dict(key='Tab', code='Tab'), None), (dict(key='ArrowRight', code='ArrowRight'), None),
+]
+
+
 def _fake_sidecar(n=5000, views=34, window=(10.0, 5.0, 8.0), seed=0):
     rng = np.random.RandomState(seed)
     xyz = rng.uniform(-60, 60, (n, 3)).astype(np.float32)
@@ -150,11 +173,9 @@ def test_js_decoder_matches_python():
 
 
 def _built():
-    ds = fx.plotted_dataset()
-    site = os.path.join(ds['cb_dir'], 'site')
-    if not os.path.isdir(site):
-        SITE.build_site(ds['cb_dir'])
-    return ds, site
+    """The dataset and its site folder; the site was built in a copy of the plotted dataset, not in place."""
+    ds = fx.built_dataset()
+    return ds, ds['site']
 
 
 def test_manifest_and_files():
@@ -219,12 +240,16 @@ def test_manifest_and_files():
                       "out[key]=name(P.colourCodes(f,t,'pred',P.outcomeRow(m,key)));"
                       "const g=P.frameGeometry(read(process.argv[4]),JSON.parse(process.argv[5]),m.half_extent);"
                       "out.whole=Array.from(g.whole.order);out.top=Array.from(g.top.order);"
+                      "out.hotkeys=JSON.parse(process.argv[6]).map(e=>{const ev=Object.assign({},e);"
+                      "if(!e.noState)ev.getModifierState=k=>k==='AltGraph'&&!!e.altGraph;return P.hotkey(ev);});"
                       "console.log(JSON.stringify(out));")
             proc = subprocess.run([node, '-e', script, page_js, _DECODE_JS, site, edge_bin,
-                                   json.dumps(dict(zip(('cx', 'cy', 'h'), window)))],
+                                   json.dumps(dict(zip(('cx', 'cy', 'h'), window))),
+                                   json.dumps([event for event, _ in _KEY_EVENTS])],
                                   capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stderr
         got = json.loads(proc.stdout)
+        assert got['hotkeys'] == [command for _, command in _KEY_EVENTS]          # what the page makes of each keydown
         back = SITE.decode_frame(open(os.path.join(site, m['frames'][0]['file']), 'rb').read())
         cls = back['cls']
         by_class = {name: np.flatnonzero(cls == code) for name, code in SITE.SITE_CLASS.items()}
@@ -244,11 +269,66 @@ def test_manifest_and_files():
                              & (np.abs(y - window[1] * 100) <= window[2] * 100))
         assert got['whole'] == whole.tolist() and got['top'] == top.tolist()
         assert len(np.setdiff1d(top, whole)) > 0                                 # beyond 45 m, in the close-ups only
+    else:
+        print('node not installed: the checks of the page script in test_manifest_and_files were not run')
     print('test_manifest_and_files passed')
+
+
+def _damaged_copy(ds, tmp, name):
+    """A copy of the built dataset's folder in ``tmp`` without its ``site/`` (the path of the copy)."""
+    cb_dir = os.path.join(tmp, name)
+    shutil.copytree(ds['cb_dir'], cb_dir, ignore=shutil.ignore_patterns('site'))
+    return cb_dir
+
+
+def _damage_last_sidecar(cb_dir, change):
+    """Rewrite the last sample's sidecar with the arrays that ``change(arrays)`` returns in place of its own."""
+    with open(os.path.join(cb_dir, 'meta.json')) as fh:
+        path = os.path.join(cb_dir, json.load(fh)['samples'][-1]['sidecar'])
+    with np.load(path) as sidecar:
+        arrays = {key: sidecar[key] for key in sidecar.files}
+    np.savez_compressed(path, **dict(arrays, **change(arrays)))
+
+
+def _refused(cb_dir, error, match):
+    """``build_site`` on a damaged copy raises ``error`` with ``match`` in its message, and writes nothing."""
+    with pytest.raises(error, match=match):
+        SITE.build_site(cb_dir)
+    assert not os.path.exists(os.path.join(cb_dir, 'site'))
+
+
+def _check_mixed_runs(ds):
+    """A folder that mixes two runs is refused before anything is written: each file that the sidecars or checks.md
+    must agree with meta.json on is damaged in a copy of its own."""
+    with tempfile.TemporaryDirectory(prefix='center_boundary_site_') as tmp:
+        # the identity of the sidecar: its rank, then its sample id
+        for name, change in (('rank', lambda a: dict(rank=np.array(int(a['rank']) + 1))),
+                             ('sample', lambda a: dict(sample_id=np.array('elsewhere/' + str(a['sample_id']))))):
+            cb_dir = _damaged_copy(ds, tmp, name)
+            _damage_last_sidecar(cb_dir, change)
+            _refused(cb_dir, ValueError, 'is that of rank')
+        # the thresholds that the sidecar was cut at, and its close-up window
+        cb_dir = _damaged_copy(ds, tmp, 'tau')
+        _damage_last_sidecar(cb_dir, lambda a: dict(tau95=a['tau95'] + 1.0))
+        _refused(cb_dir, ValueError, 'other tau95 thresholds')
+        cb_dir = _damaged_copy(ds, tmp, 'window')
+        _damage_last_sidecar(cb_dir, lambda a: dict(window=a['window'] + np.array([1.0, 0.0, 0.0])))
+        _refused(cb_dir, ValueError, 'has the window')
+        # checks.md against meta.json's count of FAIL: one FAIL line less, then a Status line that says ALL PASS
+        with open(os.path.join(ds['cb_dir'], 'checks.md')) as fh:
+            text = fh.read()
+        assert text.count('\n- FAIL ') == 3 and 'Status: 3 FAIL ' in text            # the synthetic run fails three checks
+        for name, damaged in (('checks_line', text.replace('\n- FAIL ', '\n- PASS ', 1)),
+                              ('checks_status', re.sub(r'Status: 3 FAIL [^\n]*', 'Status: ALL PASS', text))):
+            cb_dir = _damaged_copy(ds, tmp, name)
+            with open(os.path.join(cb_dir, 'checks.md'), 'w') as fh:
+                fh.write(damaged)
+            _refused(cb_dir, ValueError, 'mixes two runs')
 
 
 def test_site_refusals():
     ds, _ = _built()
+    assert 'site' not in os.listdir(fx.plotted_dataset()['cb_dir'])        # the site was built in a copy, not in the plotted folder
     with pytest.raises(FileExistsError):
         SITE.build_site(ds['cb_dir'])
 
@@ -269,6 +349,8 @@ def test_site_refusals():
         with pytest.raises(ValueError, match='prediction views'):
             SITE.build_site(cb_dir)
         assert not os.path.exists(os.path.join(cb_dir, 'site'))
+    # --- a folder that mixes two runs: a sidecar or checks.md that disagrees with meta.json ---
+    _check_mixed_runs(ds)
     print('test_site_refusals passed')
 
 

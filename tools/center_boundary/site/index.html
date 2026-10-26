@@ -290,7 +290,7 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
 .lb-hint { font-size: 12.5px; opacity: 0.75; }
 </style>
 
-<div class="wrap">
+<div id="page" class="wrap">
   <header>
     <div id="checks" class="checks" role="region" aria-labelledby="checks-label">
       <div class="checks-head">
@@ -621,6 +621,24 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
     return codes;
   }
 
+  // What a keydown asks for: 'next-colouring' (N), 'previous-colouring' (P), 'next-frame' (]), 'previous-frame'
+  // ([) or 'close' (Esc), and null for any other key. A key is read by its character (event.key) and, for the
+  // brackets, by its place on the keyboard too (event.code, the keys of [ and ] on a US keyboard). On a layout
+  // where [ and ] need AltGr (Windows reports that as Ctrl+Alt) or Option (macOS), the character is still [ or ].
+  // Ctrl and Meta (Cmd) leave a key to the browser, unless AltGr is down, which is how Windows types those
+  // characters.
+  function hotkey(event) {
+    var altGraph = typeof event.getModifierState === 'function' && event.getModifierState('AltGraph');
+    if ((event.ctrlKey || event.metaKey) && !altGraph) return null;
+    var key = event.key, code = event.code;
+    if (key === 'Escape') return 'close';
+    if (key === 'n' || key === 'N') return 'next-colouring';
+    if (key === 'p' || key === 'P') return 'previous-colouring';
+    if (key === ']' || code === 'BracketRight') return 'next-frame';
+    if (key === '[' || code === 'BracketLeft') return 'previous-frame';
+    return null;
+  }
+
   // Draw the points of one view into an RGBA buffer (uint32 per pixel) of geo.width x geo.height.
   function paint(buffer, geo, codes, palette) {
     var W = geo.width, H = geo.height, order = geo.order, px = geo.px, py = geo.py, dot = geo.dot;
@@ -637,7 +655,7 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
 
   var api = {PANELS: PANELS, PALETTE_KEYS: PALETTE_KEYS, stamp: stamp, percentile: percentile,
              planView: planView, sideView: sideView, frameGeometry: frameGeometry, colourTables: colourTables,
-             outcomeRow: outcomeRow, colourCodes: colourCodes, paint: paint, rgba32: rgba32};
+             outcomeRow: outcomeRow, colourCodes: colourCodes, paint: paint, rgba32: rgba32, hotkey: hotkey};
   if (typeof document === 'undefined') {    // under node, for the tests
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     return;
@@ -935,8 +953,10 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
     M.prediction_views.forEach(function (key) {
       viewPick.appendChild(h('option', {value: key, text: VIEW[key].label}));
     });
-    framePick.addEventListener('change', function () { state.frame = Number(framePick.value); showFrame(); });
-    viewPick.addEventListener('change', function () { setView(viewPick.value); });
+    // A select that kept the focus after a choice would swallow N, P, [ and ] (the key handler leaves form
+    // controls alone), so each gives the focus up as soon as its choice is made.
+    framePick.addEventListener('change', function () { framePick.blur(); state.frame = Number(framePick.value); showFrame(); });
+    viewPick.addEventListener('change', function () { viewPick.blur(); setView(viewPick.value); });
     $('frame-prev').addEventListener('click', function () { stepFrame(-1); });
     $('frame-next').addEventListener('click', function () { stepFrame(1); });
     $('view-prev').addEventListener('click', function () { stepView(-1); });
@@ -1218,6 +1238,13 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
   // chosen colouring on the frame's set, which follows N, P, [ and ]) or {type: 'img', src, title}.
   var lb = {open: false, source: null, opener: null};
 
+  // While the lightbox is open the page behind it is inert, so Tab stays in the lightbox. A browser without
+  // `inert` ignores the attribute, and the lightbox works as before.
+  function setPageInert(on) {
+    if (on) $('page').setAttribute('inert', '');
+    else $('page').removeAttribute('inert');
+  }
+
   function openLightbox(source, opener) {
     lb.open = true;
     lb.source = source;
@@ -1225,6 +1252,7 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
     $('lightbox').classList.remove('lb-actual');
     $('lb-size').setAttribute('aria-pressed', 'false');
     $('lightbox').hidden = false;
+    setPageInert(true);
     refreshLightbox();
     $('lb-close').focus();
   }
@@ -1233,6 +1261,7 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
     lb.open = false;
     $('lightbox').hidden = true;
     $('lb-img').removeAttribute('src');
+    setPageInert(false);    // before the focus goes back: an element of an inert page cannot take it
     if (lb.opener && document.contains(lb.opener)) lb.opener.focus();
   }
 
@@ -1300,25 +1329,25 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
   });
 
   // ---------------------------------------------------------------------- keys
-  // N / P step the colouring and ] / [ the frame, as in the PLY viewer; Esc closes the lightbox. Keys typed
-  // into a form control, or with a modifier, are left alone.
+  // N / P step the colouring and ] / [ the frame, as in the PLY viewer; Esc closes the lightbox (see hotkey for
+  // the keys and the modifiers). Keys typed into a form control are left alone, which is why a select gives up
+  // the focus once a choice is made.
   document.addEventListener('keydown', function (event) {
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.defaultPrevented) return;
     var target = event.target, tag = target && target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (target && target.isContentEditable)) return;
-    var key = event.key;
-    if (key === 'Escape') {
+    var command = hotkey(event);
+    if (command === null) return;
+    if (command === 'close') {
       if (lb.open) { closeLightbox(); event.preventDefault(); }
       return;
     }
     if (!M || !M.frames.length || (lb.open && lb.source.type === 'img')) return;
-    if (key === 'n' || key === 'N' || key === 'p' || key === 'P') {
+    if (command === 'next-colouring' || command === 'previous-colouring') {
       if (lb.open && lb.source.type === 'canvas') lb.source.mode = 'pred';
-      stepView(key === 'n' || key === 'N' ? 1 : -1);
-    } else if (key === ']' || key === '[') {
-      stepFrame(key === ']' ? 1 : -1);
+      stepView(command === 'next-colouring' ? 1 : -1);
     } else {
-      return;
+      stepFrame(command === 'next-frame' ? 1 : -1);
     }
     event.preventDefault();
   });

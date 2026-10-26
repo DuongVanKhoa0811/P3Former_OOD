@@ -357,12 +357,15 @@ def _check_views_tsv(ds, ply):
     assert [row[0] for row in rows] == FIXTURE_VIEWS and all(len(row) == len(header) for row in rows)
     for row in rows[:2]:                                                   # gt and region: nothing to say but '-'
         assert row[1:] == ['-'] * (len(header) - 1)
-    assert rows[2][1:4] == ['u', '-', '-']                                 # flat MSP has no side A
     names = ['flat-msp'] + [s['name'] for s in splits]
+    assert [row[1] for row in rows[2:]] == names == CB.prediction_views([s['name'] for s in splits])   # the score's name, not its kind u / g
+    with open(os.path.join(ds['cb_dir'], 'metrics.tsv')) as fh:             # ... so that it joins to the other tables
+        assert set(names) <= {line.split('\t')[1] for line in fh.read().splitlines()[1:]}
+    assert rows[2][1:4] == ['flat-msp', '-', '-']                          # flat MSP has no side A
     for k, row in enumerate(rows[2:]):
         if k:
             split = splits[k - 1]
-            assert row[1:4] == ['g', '.'.join(str(c) for c in split['ids']), ', '.join(split['names'])]
+            assert row[1:4] == [split['name'], '.'.join(str(c) for c in split['ids']), ', '.join(split['names'])]
         assert '-' not in row[4:]                                           # a threshold and counts everywhere
         for set_key, cell in (('test', row[4]), ('cetran', row[5])):
             assert float(cell) == pytest.approx(meta['tau95'][set_key][names[k]], rel=1e-5), (names[k], set_key)

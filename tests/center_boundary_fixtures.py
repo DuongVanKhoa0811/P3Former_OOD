@@ -22,6 +22,8 @@ real data.
 * ``exported_dataset``: another copy of the analysed dataset, after the PLY
   views were exported (``export_center_boundary.export_ply``), built once per
   process.
+* ``built_dataset``: a copy of the plotted dataset, after the website was built
+  (``build_center_boundary_site.build_site``), built once per process.
 
 The ground truth is derived here on its own, from the raw ids 17 and 28 and the
 ignore index 24, and the sweep folders, the dump folders and the pkl names are
@@ -482,3 +484,37 @@ def exported_dataset() -> Dict[str, object]:
         ply = EX.export_ply(cb_dir, analysed['data_root'])
         _EXPORTED.update(analysed, cb_dir=cb_dir, ply=ply)
     return dict(_EXPORTED)
+
+
+_BUILT = {}
+
+
+def built_dataset() -> Dict[str, object]:
+    """A dataset after the website build, built once per process.
+
+    It is ``plotted_dataset`` after ``build_center_boundary_site.build_site``
+    ran once on its output folder, with one difference: ``build_site`` runs on
+    a copy of that folder. The result has the keys of ``plotted_dataset``, with
+    ``cb_dir`` pointing at the copy (the analysis outputs plus ``plots/``,
+    ``summary.md`` and ``site/``), and ``site``, the folder that ``build_site``
+    returned. The plotted folder itself stays as ``plot_center_boundary.main``
+    left it, so that no test of the plots or of the analysis sees a ``site/``
+    that another test file built, whichever file pytest runs first (a
+    ``site/`` that it might hold is not copied). The copy lives in a temporary
+    directory that is removed when the process exits. Tests must not change
+    anything in it, and copy what they want to damage.
+
+    It imports ``build_center_boundary_site`` when it is called, so a test file
+    has to have ``tools/center_boundary`` on ``sys.path``.
+    """
+    if not _BUILT:
+        import build_center_boundary_site as SITE
+        plotted = plotted_dataset()
+        tmp = tempfile.TemporaryDirectory(prefix='center_boundary_built_')
+        atexit.register(tmp.cleanup)
+        cb_dir = os.path.join(tmp.name, 'center_boundary')
+        shutil.copytree(plotted['cb_dir'], cb_dir,
+                        ignore=shutil.ignore_patterns('site'))
+        site = SITE.build_site(cb_dir)
+        _BUILT.update(plotted, cb_dir=cb_dir, site=site)
+    return dict(_BUILT)

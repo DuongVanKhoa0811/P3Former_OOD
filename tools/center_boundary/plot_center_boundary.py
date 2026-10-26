@@ -24,9 +24,10 @@ PNG (150 dpi) and PDF, under ``CB_DIR/plots/``:
   between boundary and center.
 
 It also writes ``summary.md``: the checks, the verdict counts, one table per
-set, the distance profile and some templated facts. The facts are counts taken
-from the tables. The reading of them is written by hand in the experiment
-record, so that a re-run of this tool never overwrites it.
+set, the distance profile (the AUROC and the J of every score in every band of
+the distance) and some templated facts. The facts are counts taken from the
+tables. The reading of them is written by hand in the experiment record, so
+that a re-run of this tool never overwrites it.
 
 The figures draw the fine histograms of ``hist.npz`` in coarser display bins.
 g and u keep one display bin per tenth of a decade of log10 below 0.01 and
@@ -419,7 +420,10 @@ def plot_score(set_key: str, name: str, kind: str,
     x_low, x_high = _x_range([(x, y) for x, y, _ in curves.values()])
     peak = max([np.nanmax(y) for _, y, _ in curves.values()
                 if np.isfinite(y).any()], default=1.0)
-    title = textwrap.fill(suptitle(set_key, name, side_a), SUPTITLE_WIDTH)
+    # break_on_hyphens=False: a line break falls at a space, never inside a
+    # class name such as overhead-bridge.
+    title = textwrap.fill(suptitle(set_key, name, side_a), SUPTITLE_WIDTH,
+                          break_on_hyphens=False)
     n_lines = title.count('\n') + 1
     height = 4.2 + 0.22 * n_lines
     with plt.rc_context(STYLE):
@@ -826,25 +830,34 @@ def _set_lines(tables: Mapping, set_key: str) -> List[str]:
 
 
 def _profile_lines(tables: Mapping) -> List[str]:
-    """The ``## Distance profile`` section: AUROC per band, every score."""
+    """The ``## Distance profile`` section: AUROC and J per band, every score.
+
+    Each set has the points of each band, then one table of the AUROC in % and
+    one of J in nats (``%.3f``), each with a row per score and a column per
+    band. A band without ID or OOD points has no value: ``n/a``.
+    """
     metrics = tables['metrics']
     out = ['## Distance profile', '',
-           'AUROC in % of each score within each band of the distance to the '
-           'nearest point of another label, in metres. Descriptive only: no '
-           'verdict is drawn from it. The point counts of a band are the '
-           'same for every score.', '']
+           'AUROC in % and J in nats of each score within each band of the '
+           'distance to the nearest point of another label, in metres. '
+           'Descriptive only: no verdict is drawn from it. The point counts '
+           'of a band are the same for every score.', '']
     for key in CB.SET_KEYS:
         counts = [[band, f"{metrics[key, REFERENCES[0], band]['n_id']:,}",
                    f"{metrics[key, REFERENCES[0], band]['n_ood']:,}"]
                   for band in CB.BAND_NAMES]
-        rows = [[name] + [_num(metrics[key, name, band]['auroc'], '.2f')
-                          for band in CB.BAND_NAMES]
-                for name in tables['names']]
         out += [f'### {SET_NAMES[key]}', '']
         out += _table(['band (m)', 'ID points', 'OOD points'], counts,
                       right=(1, 2))
-        out += [''] + _table(['score', *CB.BAND_NAMES], rows,
-                             right=range(1, len(CB.BAND_NAMES) + 1)) + ['']
+        for caption, metric, spec in (('AUROC in %:', 'auroc', '.2f'),
+                                      ('J in nats:', 'j', '.3f')):
+            rows = [[name] + [_num(metrics[key, name, band][metric], spec)
+                              for band in CB.BAND_NAMES]
+                    for name in tables['names']]
+            out += ['', caption, ''] + _table(
+                ['score', *CB.BAND_NAMES], rows,
+                right=range(1, len(CB.BAND_NAMES) + 1))
+        out.append('')
     return out
 
 
@@ -921,8 +934,9 @@ def write_summary_md(cb_dir: str) -> str:
     The sections, in order: ``## Checks`` (the lines of ``checks.md``),
     ``## Verdict`` (the counts of splits under each verdict and the two
     references), one ``## <set>`` table for each of Test, Cetran and Test +
-    Cetran, ``## Distance profile`` and ``## Reading`` (counts only, ending
-    with the pointer to the experiment record). It reads the tables, not
+    Cetran, ``## Distance profile`` (the AUROC and the J of every score in
+    every band, for each set) and ``## Reading`` (counts only, ending with the
+    pointer to the experiment record). It reads the tables, not
     ``hist.npz``, and its text depends on them alone, so a re-run into the
     same folder writes the same file. The file is written under a temporary
     name and moved into place.

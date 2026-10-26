@@ -1558,7 +1558,11 @@ def _check_cli_outputs(ds):
     printed = ds['stdout'].splitlines()
     assert printed[0] == '196 frames (110 test, 86 cetran), 5 blocks, 3 splits, 2 workers'
     assert sum(line.startswith('block ') for line in printed) == 5
-    assert printed[-1] == 'checks: 4 PASS, 3 FAIL, 0 EXEMPT, 0 NOT RUN'
+    # the closing line counts the 7 check items, then the rows of the table against the sweep logs, read here from checks.md
+    rows = [line.strip().strip('|').split('|')[-1].strip() for line in checks if line.startswith('| ')][2:]
+    assert len(rows) == 15 and set(rows) == {'FAIL'}                                # the synthetic logs match none of our numbers
+    assert printed[-1] == ('checks: 4 PASS, 3 FAIL, 0 NOT RUN; sweep rows: '
+                           f"{rows.count('PASS')} PASS, {rows.count('EXEMPT')} EXEMPT, {rows.count('FAIL')} FAIL")
 
     # the sets, counted here from the dumps on their own
     dumps = {'test': _dump_totals(ds, 'logits_test'), 'cetran': _dump_totals(ds, 'logits')}
@@ -1760,7 +1764,7 @@ def _check_reruns(ds):
         lines = run('--limit', '20')
         assert lines[0] == '20 frames (10 test, 10 cetran), 2 blocks, 3 splits, 2 workers'
         assert sorted(line.split(' (')[0] for line in lines if line.startswith('block ')) == ['block 1/2', 'block 2/2']
-        assert lines[-1] == 'checks: 3 PASS, 1 FAIL, 0 EXEMPT, 3 NOT RUN'
+        assert lines[-1] == 'checks: 3 PASS, 1 FAIL, 3 NOT RUN'              # the sweep did not run: no sweep rows to count
         first = _run_outputs(out)
         meta = json.loads(first['meta.json'])                              # a smoke run records its limit, resamples and frames
         assert (meta['limit'], meta['n_resamples'], meta['seed'], meta['checks']) == (20, 20, 0, {'n_fail': 1})
@@ -1779,6 +1783,9 @@ def _check_reruns(ds):
             fh.write('keep')
         hist = os.path.join(out, 'hist.npz')
         stamp = os.stat(hist).st_mtime_ns
+        summary = os.path.join(out, 'summary.md')                        # the plot tool's file from an earlier run
+        with open(summary, 'w') as fh:
+            fh.write('Status: ALL PASS\n')
         real_summarise, calls = CB.summarise, []
 
         def record(*args, **kwargs):
@@ -1794,15 +1801,19 @@ def _check_reruns(ds):
         assert not [line for line in lines if line.startswith('block ')] and any('--skip-accumulate' in line for line in lines)
         assert sorted(os.listdir(samples)) == sorted(['dir.npz', 'notes.txt', 'sub'] + list(first['samples']))
         assert os.path.exists(os.path.join(samples, 'sub', 'x.npz')) and os.stat(hist).st_mtime_ns == stamp
+        assert not os.path.exists(summary)                               # a run that writes also removes the old summary.md
         _same_outputs(first, _run_outputs(out))
         with open(os.path.join(out, 'meta.json')) as fh:
             assert sorted(s['sidecar'] for s in json.load(fh)['samples']) == sorted('samples/' + name for name in first['samples'])
 
-        # a refused --skip-accumulate leaves the folder as it was, the meta.json and checks.md of the finished run included
+        # a refused --skip-accumulate leaves the folder as it was, the meta.json, checks.md and summary.md of the finished run included
+        with open(summary, 'w') as fh:
+            fh.write('Status: ALL PASS\n')
         before = _tree(out)
         with pytest.raises(ValueError, match='limit'):
             run('--skip-accumulate')
-        assert _tree(out) == before and {os.path.join(out, 'meta.json'), os.path.join(out, 'checks.md')} <= set(before)
+        assert _tree(out) == before
+        assert {os.path.join(out, name) for name in ('meta.json', 'checks.md', 'summary.md')} <= set(before)
         other = os.path.join(root, 'other')
         shutil.copytree(out, other)
         acc = CB.load_hist(os.path.join(other, 'hist.npz'))
@@ -1844,8 +1855,20 @@ def _check_reruns(ds):
             CB.write_sidecars = real
         samples_arg, _, _, _, folder_arg, workers_arg = seen[0]                # the samples, the output folder and --workers
         assert len(samples_arg) == 2 and folder_arg == out and workers_arg == 2
-        assert {'meta.json', 'checks.md'}.isdisjoint(os.listdir(out)) and {'hist.npz', 'splits.tsv', 'metrics.tsv'} <= set(os.listdir(out))
+        assert {'meta.json', 'checks.md', 'summary.md'}.isdisjoint(os.listdir(out))     # no "Status: ALL PASS" is left beside new tables
+        assert {'hist.npz', 'splits.tsv', 'metrics.tsv'} <= set(os.listdir(out))
         assert not [p for p in glob.glob(os.path.join(samples, '*.npz')) if os.path.isfile(p)]    # (dir.npz is a folder)
+
+        # a full run (no --limit) prints the tally of the rows against the sweep logs as well, exempt rows included
+        full = os.path.join(root, 'full')
+        shutil.copytree(ds['cb_dir'], full)                                    # the full run's hist.npz, for --skip-accumulate
+        real_tau = CB.SWEEP_EXEMPT_TAU
+        CB.SWEEP_EXEMPT_TAU = 1e9                                              # every score but Energy has a tau95 below it
+        try:
+            lines = run('--skip-accumulate', folder=full)
+        finally:
+            CB.SWEEP_EXEMPT_TAU = real_tau
+        assert lines[-1] == 'checks: 4 PASS, 3 FAIL, 0 NOT RUN; sweep rows: 0 PASS, 12 EXEMPT, 3 FAIL'
 
         # the output folder defaults to <dump-root>/center_boundary
         dump = os.path.join(root, 'dump')

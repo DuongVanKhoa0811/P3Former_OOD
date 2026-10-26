@@ -33,8 +33,9 @@ correct prediction keeps the colour of its ground truth):
 ``view score ids_A names_A tau95_test tau95_cetran``, then ``f<rank:02d>_tp
 f<rank:02d>_fp f<rank:02d>_tn f<rank:02d>_fn`` for each frame, in rank order.
 
-* ``score`` is ``u`` for flat MSP (u = 1 - max p) and ``g`` for a split
-  (g = min(P_A, P_B));
+* ``score`` is the name of the view's score, as in ``metrics.tsv``:
+  ``flat-msp`` (u = 1 - max p) or the split's name, such as ``s16``
+  (g = min(P_A, P_B)); the names of ``CB.prediction_views``;
 * ``ids_A`` and ``names_A`` are the classes on side A of the split, as in
   ``splits.tsv``, and ``-`` for flat MSP;
 * ``tau95_test`` and ``tau95_cetran`` are the thresholds of the view on the two
@@ -79,7 +80,11 @@ N / P step through the views of a frame and keep the camera, and ] / [ move to
 the next / previous frame, which opens on ``000_gt``. Leave the viewer in its
 first colour mode, ``semantic``, which shows the colours of the files: C also
 offers intensity and height, and H highlights the DSO class whose id is the
-frame's rank, which means nothing for these files.
+frame's rank, which means nothing for these files. With ``--csv folders.csv``
+the viewer's console breakdown of a frame lists its points by raw class id (the
+``semantic`` field of the source PLY) and labels each id that is also a frame
+rank with that frame's name from the CSV: read the ids of that table, not its
+names.
 """
 import argparse
 import csv
@@ -337,21 +342,20 @@ def _view_cells(meta: Mapping, splits: List[Dict]) -> List[List[str]]:
     One row per view, in the order of ``CB.view_names``:
     ``VIEWS_COLUMNS`` without the counts.
     """
-    names = CB.view_names([split['name'] for split in splits])
+    split_names = [split['name'] for split in splits]
+    names = CB.view_names(split_names)
     rows = [[names[GT]] + [NO_VALUE] * (len(VIEWS_COLUMNS) - 1),
             [names[REGION]] + [NO_VALUE] * (len(VIEWS_COLUMNS) - 1)]
-    scores = ['flat-msp'] + [split['name'] for split in splits]
-    for k, score in enumerate(scores):
+    for k, score in enumerate(CB.prediction_views(split_names)):
         if k == 0:
-            kind, ids, classes = 'u', NO_VALUE, NO_VALUE
+            ids, classes = NO_VALUE, NO_VALUE
         else:
             split = splits[k - 1]
-            kind = 'g'
             ids = '.'.join(str(c) for c in split['ids'])
             classes = ', '.join(split['names'])
         thresholds = [format(meta['tau95'][key][score], '.6g')
                       for key in CB.SETS]
-        rows.append([names[FIRST_PREDICTION + k], kind, ids, classes]
+        rows.append([names[FIRST_PREDICTION + k], score, ids, classes]
                     + thresholds)
     return rows
 

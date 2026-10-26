@@ -1956,10 +1956,16 @@ def _check_split_list(splits: Sequence[Dict],
                     f'{want_n}, from {want_first} to {want_last}')
 
 
+def _sweep_tally(rows: Sequence[Dict]) -> Dict[str, int]:
+    """The number of rows of the comparison with the sweep logs under each
+    status: ``PASS``, ``EXEMPT`` and ``FAIL``."""
+    return {status: sum(row['status'] == status for row in rows)
+            for status in ('PASS', 'EXEMPT', 'FAIL')}
+
+
 def _check_sweep(rows: Sequence[Dict]) -> Tuple[str, str]:
     """FAIL if any row of the comparison with the sweep logs fails."""
-    tally = {status: sum(row['status'] == status for row in rows)
-             for status in ('PASS', 'EXEMPT', 'FAIL')}
+    tally = _sweep_tally(rows)
     detail = (f"{len(rows)} rows, {tally['PASS']} PASS, {tally['EXEMPT']} "
               f'EXEMPT (tau95 below {SWEEP_EXEMPT_TAU:g}), '
               f"{tally['FAIL']} FAIL")
@@ -2361,11 +2367,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     (``select_samples`` of ``frame_table``) and ``write_sidecars``;
     ``run_checks`` and ``write_checks``; and ``write_meta``, last.
 
-    Before it writes, the ``meta.json`` and ``checks.md`` of an earlier run in
-    the folder are removed, and so are the old ``*.npz`` files in ``samples/``,
-    so that a run that stops half way leaves no sign of a finished one. It
-    returns 0 even when checks FAIL, after printing ``checks: <p> PASS, <f>
-    FAIL, <e> EXEMPT, <n> NOT RUN`` (the counts are of the seven checks).
+    Before it writes, the ``meta.json``, ``checks.md`` and ``summary.md`` (the
+    plot tool's) of an earlier run in the folder are removed, and so are the
+    old ``*.npz`` files in ``samples/``, so that a run that stops half way
+    leaves no sign of a finished one. It returns 0 even when checks FAIL, after
+    printing ``checks: <p> PASS, <f> FAIL, <n> NOT RUN`` (the counts are of the
+    seven checks, none of which is ever EXEMPT) and, when the sweep ran, ``;
+    sweep rows: <p> PASS, <e> EXEMPT, <f> FAIL`` (the counts are of the rows of
+    the comparison with the sweep logs, which are the ones that can be
+    EXEMPT).
     """
     args = _parse_args(argv)
     out_dir = args.out_dir or osp.join(args.dump_root, 'center_boundary')
@@ -2390,9 +2400,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         acc = _load_matching_hist(hist_path, splits, frames, args.limit)
         print_progress(f'using {hist_path} (--skip-accumulate)')
 
-    # From here on the folder is written to.
+    # From here on the folder is written to. summary.md is the plot tool's
+    # file; a failed re-run must not leave its "Status: ALL PASS" beside the
+    # new tables.
     os.makedirs(out_dir, exist_ok=True)
-    for name in ('meta.json', 'checks.md'):
+    for name in ('meta.json', 'checks.md', 'summary.md'):
         if osp.isfile(osp.join(out_dir, name)):
             os.remove(osp.join(out_dir, name))
     write_splits_tsv(osp.join(out_dir, 'splits.tsv'), splits)
@@ -2414,11 +2426,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.dump_root, args.limit is not None)
     n_fail = write_checks(osp.join(out_dir, 'checks.md'), items, sweep_rows)
     write_meta(out_dir, acc, splits, summary, samples, n_fail, args)
+    # No item is ever EXEMPT (only a sweep row is): the items have no such
+    # term.
     tally = {status: sum(item['status'] == status for item in items)
              for status in CHECK_STATUSES}
-    print_progress(
-        f"checks: {tally['PASS']} PASS, {tally['FAIL']} FAIL, "
-        f"{tally['EXEMPT']} EXEMPT, {tally['NOT RUN']} NOT RUN")
+    line = (f"checks: {tally['PASS']} PASS, {tally['FAIL']} FAIL, "
+            f"{tally['NOT RUN']} NOT RUN")
+    if sweep_rows:
+        rows = _sweep_tally(sweep_rows)
+        line += (f"; sweep rows: {rows['PASS']} PASS, {rows['EXEMPT']} "
+                 f"EXEMPT, {rows['FAIL']} FAIL")
+    print_progress(line)
     return 0
 
 

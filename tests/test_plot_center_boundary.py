@@ -191,12 +191,38 @@ def _captured_figures(tables, hists, key, draw):
     return figures
 
 
+def _check_long_suptitle(tables, hists):
+    """A long side A is wrapped at a space, never inside a hyphenated class name such as overhead-bridge.
+
+    The side A is that of the real split s0.1.2.3.4.6.7.10.16.17.18; the figure is drawn from the data of s16 (the
+    title is what matters). On Test, the default wrapping of 130 characters would end the first line in 'overhead-'.
+    """
+    import matplotlib.pyplot as plt
+    side_a = ['car', 'bicycle', 'motorcycle', 'truck', 'bus', 'rider', 'traffic-sign', 'unpaved-road', 'overhead-bridge', 'gate',
+              'pole-like-object']
+    name, offsets = 's0.1.2.3.4.6.7.10.16.17.18', tables['offsets']
+
+    def draw(tables_, hists_, key):
+        score_hists = {region: hists_[key][:, r, offsets[2]:offsets[3]] for r, region in enumerate(PB.REGIONS)}
+        rows = {region: tables_['metrics'][key, 's16', region] for region in PB.REGIONS}
+        PB.plot_score(key, name, 'g', side_a, score_hists, rows, os.path.join(tables_['cb_dir'], 'long'))
+
+    for key in CB.SET_KEYS:                                                  # three titles of different lengths
+        fig = _captured_figures(tables, hists, key, draw)['long']
+        lines = fig.texts[0].get_text().split('\n')
+        assert not any(line.endswith('-') for line in lines), (key, lines)
+        assert len(lines) == 2 and ' '.join(lines) == PB.suptitle(key, name, side_a), (key, lines)
+        assert all(len(line) <= PB.SUPTITLE_WIDTH for line in lines)
+        plt.close(fig)
+
+
 def _check_figure_contents(cb, names):
     """What the figures draw, read back from their artists: colours, curves, titles, rows and letters."""
     import matplotlib.pyplot as plt
     from matplotlib.collections import PathCollection
     tables = PB.load_tables(cb)
     hists = PB.load_hists(tables)
+    _check_long_suptitle(tables, hists)
     metrics, boot = tables['metrics'], tables['bootstrap']
     for key in CB.SET_KEYS:
         figures = _captured_figures(tables, hists, key, PB.plot_set)
@@ -321,15 +347,25 @@ def _check_summary_md(cb, names):
                 f"{float(d['dauroc']):+.2f} [{float(d['dauroc_lo']):+.2f}, {float(d['dauroc_hi']):+.2f}]",
                 f"{float(c['j']):.3f}", f"{float(b['j']):.3f}",
                 f"{float(d['dj']):+.3f} [{float(d['dj_lo']):+.3f}, {float(d['dj_hi']):+.3f}]", d['set_verdict']], (key, row[0])
-    # the distance profile: points per band, then the AUROC of every score in every band
+    # the distance profile: points per band, then the AUROC and the J of every score in every band
     profile = _section(text, 'Distance profile')
     for key, title in (('test', 'Test'), ('cetran', 'Cetran'), ('test_cetran', 'Test + Cetran')):
-        points, aurocs = _tables(_section(profile, title, level='###'))
+        section = _section(profile, title, level='###')
+        points, aurocs, js = _tables(section)
         assert points[1:] == [[band, f"{int(metrics[key, 'flat-msp', band]['n_id']):,}",
                                f"{int(metrics[key, 'flat-msp', band]['n_ood']):,}"] for band in CB.BAND_NAMES]
         assert aurocs[0] == ['score', *CB.BAND_NAMES] and [row[0] for row in aurocs[1:]] == names
         for row in aurocs[1:]:
             assert row[1:] == [f"{float(metrics[key, row[0], band]['auroc']):.2f}" for band in CB.BAND_NAMES]
+        # J in nats, after the AUROC table and in the same layout (spec A5: "AUROC and J per distance band"), 3 decimals
+        assert js[0] == ['score', *CB.BAND_NAMES] and [row[0] for row in js[1:]] == names
+        for row in js[1:]:
+            assert row[1:] == [f"{float(metrics[key, row[0], band]['j']):.3f}" for band in CB.BAND_NAMES], (key, row[0])
+        assert js[1][1] == f"{float(metrics[key, 'flat-msp', CB.BAND_NAMES[0]]['j']):.3f}"      # one cell, recomputed by hand
+        captions = section.splitlines()                                          # each table has its caption
+        assert captions.index('AUROC in %:') < captions.index('J in nats:')
+        assert captions[captions.index('AUROC in %:') + 2].startswith('| score |')
+        assert captions[captions.index('J in nats:') + 2].startswith('| score |')
     # the reading holds counts only, and ends with the pointer to the experiment record
     signs, set_verdicts = _tables(_section(text, 'Reading'))
     assert signs[0] == ['set', 'measure', 'above 0', 'below 0', 'interval above 0', 'interval below 0', 'no value']
@@ -402,6 +438,7 @@ def _check_damaged_copy(cb):
         acc['block_hist'][in_test, S.OOD, S.BOUNDARY, :] = 0
         acc['block_hist'][in_test[0], S.ID, S.CENTER, bottom_bin] += 2000
         acc['block_hist'][in_test[0], S.OOD, S.CENTER, bottom_bin] += 300
+        acc['band_hist'][CB.SETS.index('test'), S.OOD, CB.BAND_NAMES.index('2+'), :] = 0   # no OOD point 2 m or more away on Test
         CB.save_hist(os.path.join(copy, 'hist.npz'), acc)
         CB.summarise(acc, splits, copy, n_resamples=20, workers=1)
         rows = {(r['set'], r['score'], r['subset']): r for r in _read_tsv(os.path.join(copy, 'metrics.tsv'))}
@@ -440,6 +477,10 @@ def _check_damaged_copy(cb):
         text = PB.write_summary_md(copy)
         assert 'n/a' in _section(text, 'Test') and 'n/a' not in _section(text, 'Cetran')
         assert not re.search(r'\bnan\b', text, re.I)
+        _, aurocs, js = _tables(_section(_section(text, 'Distance profile'), 'Test', level='###'))
+        for table in (aurocs, js):                                              # a band without OOD points has no AUROC and no J
+            assert table[0][-1] == '2+' and {row[-1] for row in table[1:]} == {'n/a'}
+            assert all('n/a' not in row[1:-1] for row in table[1:])             # and the other bands are not affected
         verdicts = _read_tsv(os.path.join(copy, 'verdict.tsv'))
         assert any(v['verdict'] == 'mixed' for v in verdicts)                   # Test has no boundary OOD points: unclear
         _check_verdict_counts(text, verdicts)
