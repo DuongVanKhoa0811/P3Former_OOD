@@ -19,6 +19,9 @@ real data.
 * ``plotted_dataset``: a copy of that analysed dataset after the figures and
   ``summary.md`` were made (``plot_center_boundary.main``), built once per
   process.
+* ``exported_dataset``: another copy of the analysed dataset, after the PLY
+  views were exported (``export_center_boundary.export_ply``), built once per
+  process.
 
 The ground truth is derived here on its own, from the raw ids 17 and 28 and the
 ignore index 24, and the sweep folders, the dump folders and the pkl names are
@@ -445,3 +448,37 @@ def plotted_dataset() -> Dict[str, object]:
             raise RuntimeError(f'plot_center_boundary.main returned {code}')
         _PLOTTED.update(analysed, cb_dir=cb_dir, plot_stdout=printed.getvalue())
     return dict(_PLOTTED)
+
+
+_EXPORTED = {}
+
+
+def exported_dataset() -> Dict[str, object]:
+    """A dataset after the PLY export, built once per process.
+
+    It is ``analysed_dataset`` after ``export_center_boundary.export_ply`` ran
+    once on its output folder, with one difference: ``export_ply`` runs on a
+    copy of that folder. The result has the keys of ``analysed_dataset``, with
+    ``cb_dir`` pointing at the copy (the analysis outputs plus ``ply/``), and
+    ``ply``, the folder that ``export_ply`` returned. The analysed folder
+    itself stays as ``center_boundary.main`` left it, because a test of that
+    command line lists its files, and pytest's file order is not a contract:
+    ``ply/`` must not appear in it, whichever test file runs first. The copy
+    lives in a temporary directory that is removed when the process exits.
+    Tests must not change anything in it, and copy what they want to damage.
+    The sidecars in the copy still name the source PLYs of the analysed
+    dataset, which the export only reads.
+
+    It imports ``export_center_boundary`` when it is called, so a test file has
+    to have ``tools/center_boundary`` on ``sys.path``.
+    """
+    if not _EXPORTED:
+        import export_center_boundary as EX
+        analysed = analysed_dataset()
+        tmp = tempfile.TemporaryDirectory(prefix='center_boundary_exported_')
+        atexit.register(tmp.cleanup)
+        cb_dir = os.path.join(tmp.name, 'center_boundary')
+        shutil.copytree(analysed['cb_dir'], cb_dir)
+        ply = EX.export_ply(cb_dir, analysed['data_root'])
+        _EXPORTED.update(analysed, cb_dir=cb_dir, ply=ply)
+    return dict(_EXPORTED)
