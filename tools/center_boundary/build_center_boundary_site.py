@@ -1,17 +1,103 @@
-"""The private website (Part D): the frame data that its page draws.
+"""The private website (Part D): the site folder, its manifest and its frames.
 
-The page draws every sample frame itself, on canvases, from one small binary
-per frame, ``frames/<rank>.bin`` of the site folder. This module packs a
-frame into that binary and unpacks it again:
+The page of the website, ``site/index.html`` next to this module, shows the
+results of the analysis and draws every sample frame itself, on canvases, from
+one small binary per frame. This module builds the folder that the page reads:
 
-* ``prepare_frame(sidecar)`` takes a sample's sidecar (``write_sidecars`` of
-  ``center_boundary.py``) and returns the points as the page needs them, in
-  drawing order;
-* ``encode_frame`` writes them as bytes, and ``decode_frame`` reads the bytes
-  back. ``decode_frame`` mirrors the page's decoder, ``site/decode.js``: the
-  two must read every bit alike, or the page would show the errors of another
-  view and nothing would look broken. The test of this module runs
-  ``decode.js`` under node on a frame that ``encode_frame`` wrote.
+* ``build_site(cb_dir)`` writes ``<cb_dir>/site/`` from the outputs of
+  ``center_boundary.py`` (Part A) and ``plot_center_boundary.py`` (Part B);
+* ``build_manifest(cb_dir)`` returns what goes into ``manifest.json``;
+* ``prepare_frame``, ``encode_frame`` and ``decode_frame`` turn a sample's
+  sidecar into its frame file and read the file back.
+
+Run it from the repo root, after the analysis and the figures:
+
+    python tools/center_boundary/build_center_boundary_site.py [CB_DIR]
+
+CB_DIR defaults to ``work_dirs/p3former_2xb1_3x_dso_ood_dump/center_boundary``.
+
+The site folder
+---------------
+
+``build_site`` writes, in this order, and ``manifest.json`` last, so that a
+site whose build stopped half way has no manifest and the page says so:
+
+* ``frames/<rank:02d>.bin``: one frame file per sample frame of ``meta.json``,
+  in rank order (the layout is below);
+* ``plots/<set>/*.png``: the PNGs of Part B for Test, Cetran and Test +
+  Cetran, one per score (``<NN>_<score>.png``) plus ``summary.png`` and
+  ``profile.png``. The PDFs stay behind;
+* ``index.html`` and ``decode.js``, copied from the ``site/`` folder next to
+  this module, wherever the tool runs from;
+* ``manifest.json``.
+
+The page reads only these files, by relative path, so the folder is the whole
+website: Claude publishes it as a private claude.ai artifact.
+
+``build_site`` refuses a ``site/`` that holds anything (``FileExistsError``):
+a build over the files of an earlier one would mix two runs. A folder without
+``plots/`` raises ``FileNotFoundError`` (run ``plot_center_boundary.py``
+first), and so does a missing figure or sidecar. Like the other tools, it
+refuses to write anywhere under the data (``ensure_outside_data``). Every
+input is read and checked before the first file is written: the tables (with
+``load_tables`` of the plot tool), ``checks.md``, every figure, and every
+sidecar, which must belong to its sample of ``meta.json`` and hold its
+outcomes in the order of the manifest's ``prediction_views``.
+
+The manifest
+------------
+
+``manifest.json`` holds everything the page shows except the frames and the
+figures. NaN, which JSON cannot hold, is written as null. The keys:
+
+* ``title`` and ``created`` (the time of the build);
+* ``run``: ``limit`` (null, or the ``--limit`` of a smoke run),
+  ``n_resamples`` and ``seed`` of the bootstrap;
+* ``checks``: ``status`` (``ALL PASS`` or ``<n> FAIL (...)``, as
+  ``checks.md`` has it), ``n_fail`` and ``lines``, the check lines of
+  ``checks.md`` word for word (``- <STATUS> <name>: <detail>``);
+* ``colours`` (``COLOURS`` of ``center_boundary.py``), ``class_codes``
+  (``SITE_CLASS``) and ``outcome_codes`` (``SITE_OUTCOME``): what the page
+  needs to colour a point from its class and its 2-bit outcome;
+* ``half_extent``: ``HALF_EXTENT``, the half-size of the whole-frame view;
+* ``headline``: the number of splits that ``supports``, ``contradicts`` or is
+  ``mixed`` on the hypothesis, and the verdicts of ``flat-msp`` and
+  ``flat-energy``;
+* ``sets``: for each set, ``label``, ``frames``, ``points``, ``n_id``,
+  ``n_ood``, ``boundary_share_id`` and ``boundary_share_ood``;
+* ``prediction_views``: the keys of the prediction views, flat MSP and then
+  the splits. Prediction view ``j`` is row ``j`` of every sidecar's
+  ``outcome`` and view ``j`` of every frame file, so the page finds the row of
+  a view by its position in this list;
+* ``views``: the 3 + S views of a frame in the order of ``view_names`` (the
+  PLY files of Part C): ``gt``, ``region``, then the prediction views. Each
+  has ``index`` (its number), ``key`` and ``label``, such as
+  ``003 s0.1.3.5.10.16 — car, bicycle, ...``. A prediction view also has
+  ``kind`` (``u`` or ``g``), ``ids_A`` and ``names_A`` (null for flat MSP),
+  ``tau95`` on Test and Cetran, ``metrics`` (for each set, ``all``,
+  ``center`` and ``boundary``, each with ``auroc``, ``ap``, ``fpr95`` and
+  ``j``), ``bootstrap`` (for each set, ``dauroc``, ``dauroc_lo``,
+  ``dauroc_hi``, ``dj``, ``dj_lo``, ``dj_hi`` and ``set_verdict``),
+  ``verdict`` and ``plot`` (for each set, its figure);
+* ``frames``: for each sample, in rank order, ``rank``, ``set``,
+  ``sequence``, ``frame_id``, ``pick``, ``file``, ``n_points`` (the points of
+  its frame file), ``n_points_all`` (the points of the frame), ``window``
+  (``cx``, ``cy``, ``h``) and ``counts``: for each prediction view, the
+  ``tp``, ``fp``, ``tn`` and ``fn`` points of the whole frame, at tau95 of the
+  frame's own set, as in ``views.tsv`` of Part C;
+* ``tables``: for each set, one row per score in score order (flat MSP, flat
+  Energy, then the splits), each with ``score``, ``index`` (its position, the
+  ``NN`` of its figure), ``kind``, ``names_A``, ``metrics``, ``bootstrap``
+  and ``plot`` of that set, as a view has them, and ``verdict``;
+* ``bands`` (``BAND_NAMES``) and ``profile``: for each set and score, its
+  AUROC in each band of the distance to another label;
+* ``plots``: ``summary`` and ``profile``, the path of each figure per set.
+
+AUROC, AP and FPR@95 are in percent, J in nats, ``dauroc`` in percentage
+points. Paths are relative to the site folder.
+
+The frame files
+---------------
 
 ``prepare_frame`` keeps the points of the whole-frame view, |x| <= 45 m and
 |y| <= 45 m (``HALF_EXTENT``), and every point of the sidecar's close-up window
@@ -46,11 +132,23 @@ i * ceil(V / 4) + v // 4, at bits 2 * (v % 4) and 2 * (v % 4) + 1 (the lower
 bit is the lower bit of the code). The unused bits of a point's last byte are
 0. ``decode_frame`` raises ``ValueError`` for a buffer with another magic, a
 reserved word other than 0, or a length that the header does not give.
+
+``decode_frame`` mirrors the page's decoder, ``site/decode.js``: the two must
+read every bit alike, or the page would show the errors of another view and
+nothing would look broken. The test of this module runs ``decode.js`` under
+node on frames that ``encode_frame`` wrote.
 """
+import argparse
+import datetime
+import json
+import os
 import os.path as osp
+import re
+import shutil
 import struct
 import sys
-from typing import Dict, Mapping, Tuple
+import zipfile
+from typing import Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -61,6 +159,8 @@ sys.path.insert(0, osp.dirname(osp.dirname(_HERE)))
 
 import center_boundary as CB  # noqa: E402
 import center_boundary_stats as S  # noqa: E402
+import export_center_boundary as EX  # noqa: E402
+import plot_center_boundary as PB  # noqa: E402
 
 # The whole-frame view shows the square of half-size HALF_EXTENT metres around
 # the sensor, and the frame binary keeps no point beyond it, except the points
@@ -279,3 +379,425 @@ def decode_frame(buf: bytes) -> Dict[str, np.ndarray]:
     return dict(xyz_cm=np.ascontiguousarray(xyz.reshape(3, n).T,
                                             dtype=np.int16),
                 cls=cls.copy(), out2=np.ascontiguousarray(out2))
+
+
+# ----------------------------------------------------------------- the site
+SITE_DIR = 'site'
+PLOTS_DIR = 'plots'
+FRAMES_DIR = 'frames'
+MANIFEST = 'manifest.json'
+# The files of the page, copied from the site/ folder next to this module.
+PAGE_FILES = ('index.html', 'decode.js')
+DEFAULT_CB_DIR = osp.join(CB.DUMP_ROOT, 'center_boundary')
+TITLE = 'Center or Boundary'
+# The views that the page colours from the class of a point, which come before
+# the prediction views, and their labels.
+CLASS_VIEWS = {'gt': 'ground truth', 'region': 'center / boundary'}
+# What the manifest keeps of each score on each set: the metrics of three
+# subsets, and the differences of the bootstrap with their intervals.
+REGION_SUBSETS = ('all', 'center', 'boundary')
+METRIC_KEYS = ('auroc', 'ap', 'fpr95', 'j')
+BOOTSTRAP_KEYS = ('dauroc', 'dauroc_lo', 'dauroc_hi', 'dj', 'dj_lo', 'dj_hi')
+SET_FIELDS = ('frames', 'points', 'n_id', 'n_ood', 'boundary_share_id',
+              'boundary_share_ood')
+VERDICTS = ('supports', 'contradicts', 'mixed')
+# The arrays of a sidecar that the build reads; its scores are never read.
+SIDECAR_KEYS = ('xyz', 'label', 'region', 'outcome', 'window', 'rank', 'set',
+                'sample_id', 'prediction_views', 'tau95')
+# A check line of checks.md: '- <STATUS> <name>: <detail>'.
+_CHECK_LINE = re.compile(
+    r'- (%s) ' % '|'.join(re.escape(s) for s in CB.CHECK_STATUSES))
+
+
+def _number(value: float) -> Optional[float]:
+    """A float for JSON, with NaN as None: JSON has no NaN."""
+    value = float(value)
+    return None if np.isnan(value) else value
+
+
+def _figure(set_key: str, index: int, score: str) -> str:
+    """The figure of a score, relative to the site folder (and to CB_DIR).
+
+    ``index`` is the position of the score in score order, the ``NN`` of the
+    file names of ``plot_center_boundary.py``: 00 for flat MSP, 01 for flat
+    Energy and 2 + k for split k. It is not the number of the score's view.
+    """
+    return f'{PLOTS_DIR}/{set_key}/{index:02d}_{score}.png'
+
+
+def _read_checks(text: str, n_fail: int) -> Dict:
+    """``checks`` of the manifest, from the text of ``checks.md``.
+
+    ``n_fail`` is the count of ``meta.json``. A text that is not laid out as
+    ``write_checks`` writes it, or that counts another number of FAILs, raises
+    ``ValueError``: the folder then mixes two runs, and a FAIL must never be
+    lost on the way to the page.
+    """
+    lines = text.splitlines()
+    if not lines or lines[0] != PB.CHECKS_TITLE:
+        raise ValueError(f"checks.md does not start with '{PB.CHECKS_TITLE}'")
+    status = [line[len('Status: '):] for line in lines
+              if line.startswith('Status: ')]
+    end = next((i for i, line in enumerate(lines)
+                if i > 0 and line.startswith('## ')), len(lines))
+    items = [line for line in lines[1:end] if line.startswith('- ')]
+    unknown = [line for line in items if not _CHECK_LINE.match(line)]
+    if len(status) != 1 or unknown:
+        raise ValueError(
+            f'checks.md should have one Status line and check lines that '
+            f'start with one of {list(CB.CHECK_STATUSES)}; it has '
+            f'{len(status)} Status lines and {len(unknown)} other lines')
+    found = sum(line.startswith('- FAIL ') for line in items)
+    agrees = (status[0] == 'ALL PASS' if n_fail == 0
+              else status[0].startswith(f'{n_fail} FAIL '))
+    if found != n_fail or not agrees:
+        raise ValueError(
+            f'checks.md has {found} FAIL lines and the status '
+            f'{status[0]!r}, but meta.json counts {n_fail} FAIL: the folder '
+            'mixes two runs')
+    return dict(status=status[0], n_fail=n_fail, lines=items)
+
+
+def _score_record(tables: Mapping, set_key: str, score: str) -> Dict:
+    """``metrics`` and ``bootstrap`` of one score on one set."""
+    metrics = {subset: {key: _number(tables['metrics'][set_key, score,
+                                                       subset][key])
+                        for key in METRIC_KEYS}
+               for subset in REGION_SUBSETS}
+    row = tables['bootstrap'][set_key, score]
+    bootstrap = {key: _number(row[key]) for key in BOOTSTRAP_KEYS}
+    bootstrap['set_verdict'] = row['set_verdict']
+    return dict(metrics=metrics, bootstrap=bootstrap)
+
+
+def _views(tables: Mapping) -> List[Dict]:
+    """``views`` of the manifest: the 3 + S views of a frame, in order.
+
+    The order and the numbers are those of ``CB.view_names``: ``gt``,
+    ``region``, then the prediction views, which must be
+    ``CB.prediction_views`` in order, or ``ValueError``.
+    """
+    names, kinds, meta = tables['names'], tables['kinds'], tables['meta']
+    splits = {split['name']: split for split in tables['splits']}
+    split_names = [split['name'] for split in tables['splits']]
+    verdicts = {row['score']: row['verdict'] for row in tables['verdicts']}
+    views = []
+    for view_name in CB.view_names(split_names):
+        number, key = view_name.split('_', 1)
+        if key in CLASS_VIEWS:
+            views.append(dict(index=int(number), key=key,
+                              label=f'{number} {CLASS_VIEWS[key]}'))
+            continue
+        split = splits.get(key)  # None for flat MSP, which has no sides
+        k = names.index(key)  # the position of the view's score
+        side_a = (PB.DESCRIPTIONS[key] if split is None
+                  else ', '.join(split['names']))
+        view = dict(
+            index=int(number), key=key, label=f'{number} {key} — {side_a}',
+            kind=kinds[k],
+            ids_A=None if split is None else [int(c) for c in split['ids']],
+            names_A=None if split is None else list(split['names']),
+            tau95={set_key: _number(meta['tau95'][set_key][key])
+                   for set_key in CB.SETS},
+            metrics={}, bootstrap={}, verdict=verdicts[key], plot={})
+        for set_key in CB.SET_KEYS:
+            record = _score_record(tables, set_key, key)
+            view['metrics'][set_key] = record['metrics']
+            view['bootstrap'][set_key] = record['bootstrap']
+            view['plot'][set_key] = _figure(set_key, k, key)
+        views.append(view)
+    keys = [view['key'] for view in views]
+    if keys != [*CLASS_VIEWS, *CB.prediction_views(split_names)]:
+        raise ValueError(
+            f'the views {keys} are not {list(CLASS_VIEWS)} and then the '
+            'prediction views in order, which the page relies on')
+    return views
+
+
+def _tables(tables: Mapping) -> Dict[str, List[Dict]]:
+    """``tables`` of the manifest: every score on every set, in score order."""
+    splits = {split['name']: split for split in tables['splits']}
+    verdicts = {row['score']: row['verdict'] for row in tables['verdicts']}
+    out = {}
+    for set_key in CB.SET_KEYS:
+        rows = []
+        for k, name in enumerate(tables['names']):
+            split = splits.get(name)
+            row = dict(score=name, index=k, kind=tables['kinds'][k],
+                       names_A=None if split is None else list(split['names']))
+            row.update(_score_record(tables, set_key, name))
+            row.update(verdict=verdicts[name],
+                       plot=_figure(set_key, k, name))
+            rows.append(row)
+        out[set_key] = rows
+    return out
+
+
+def _headline(verdict_rows: List[Mapping]) -> Dict:
+    """The number of splits under each verdict, and the two references'."""
+    splits = [row for row in verdict_rows if row['score'] not in PB.REFERENCES]
+    headline = {verdict: sum(row['verdict'] == verdict for row in splits)
+                for verdict in VERDICTS}
+    headline.update({row['score']: row['verdict'] for row in verdict_rows
+                     if row['score'] in PB.REFERENCES})
+    return headline
+
+
+def _read_sidecar_file(path: str) -> Dict[str, np.ndarray]:
+    """The arrays ``SIDECAR_KEYS`` of a sidecar, each read once.
+
+    A file that is not such a sidecar raises ``ValueError`` naming it.
+    """
+    try:
+        with open(path, 'rb') as fh, np.load(fh) as sidecar:
+            return {key: sidecar[key] for key in SIDECAR_KEYS}
+    except (KeyError, ValueError, EOFError, zipfile.BadZipFile) as error:
+        raise ValueError(
+            f'the sidecar {path} cannot be read: {error}') from error
+
+
+def _frame(cb_dir: str, sample: Mapping, predictions: List[str],
+           tau95: Mapping[str, float]) -> Tuple[Dict, bytes]:
+    """The manifest record and the frame file of one sample of ``meta.json``.
+
+    ``predictions`` are the manifest's prediction views and ``tau95`` the
+    thresholds of ``meta.json`` on the sample's set, by score. The sidecar
+    must belong to the sample (rank, set and sample id), hold the outcomes of
+    ``predictions`` in that order, and have the thresholds and the window of
+    ``meta.json``; otherwise ``ValueError`` names it. So does any error of
+    ``prepare_frame``.
+    """
+    path = osp.join(cb_dir, sample['sidecar'])
+    if not osp.isfile(path):
+        raise FileNotFoundError(f"the sidecar {path} of sample "
+                                f"{sample['sample_id']} does not exist")
+    sidecar = _read_sidecar_file(path)
+    found = (int(sidecar['rank']), str(sidecar['set']),
+             str(sidecar['sample_id']))
+    if found != (sample['rank'], sample['set'], sample['sample_id']):
+        raise ValueError(
+            f'the sidecar {path} is that of rank {found[0]}, {found[1]} '
+            f"{found[2]}, but meta.json lists rank {sample['rank']}, "
+            f"{sample['set']} {sample['sample_id']} there: the folder mixes "
+            'two runs')
+    views = [str(view) for view in sidecar['prediction_views']]
+    if views != predictions:
+        raise ValueError(
+            f'the sidecar {path} holds the outcomes of other prediction views '
+            f'than the manifest ({len(views)} against {len(predictions)}, or '
+            'in another order), so the page would colour a view with the '
+            'errors of another: the folder mixes two runs')
+    try:
+        xyz_cm, cls, out2 = prepare_frame(sidecar)
+    except ValueError as error:
+        raise ValueError(f'the sidecar {path}: {error}') from error
+    thresholds = np.array([tau95[view] for view in predictions],
+                          dtype=np.float64)
+    if not np.array_equal(sidecar['tau95'], thresholds):
+        raise ValueError(
+            f'the sidecar {path} was cut at other tau95 thresholds than '
+            f"meta.json gives for {sample['set']}: the folder mixes two runs")
+    window = dict(zip(('cx', 'cy', 'h'),
+                      (float(value) for value in sidecar['window'])))
+    if window != sample['window']:
+        raise ValueError(
+            f"the sidecar {path} has the window {window}, but meta.json has "
+            f"{sample['window']}: the folder mixes two runs")
+    counts = {view: dict(zip(EX.COUNT_CODES, EX.outcome_counts(row)))
+              for view, row in zip(predictions, sidecar['outcome'])}
+    rank = int(sample['rank'])
+    record = dict(
+        rank=rank, set=sample['set'], sequence=sample['sequence'],
+        frame_id=sample['frame_id'], pick=sample['pick'],
+        file=f'{FRAMES_DIR}/{rank:02d}.bin', n_points=int(len(cls)),
+        n_points_all=int(len(sidecar['label'])), window=window,
+        counts=counts)
+    return record, encode_frame(xyz_cm, cls, out2)
+
+
+def _figure_paths(manifest: Mapping) -> List[str]:
+    """Every figure that the manifest names, once each, sorted."""
+    paths = [row['plot'] for rows in manifest['tables'].values()
+             for row in rows]
+    paths += [path for view in manifest['views']
+              for path in view.get('plot', {}).values()]
+    paths += [path for kind in manifest['plots'].values()
+              for path in kind.values()]
+    return sorted(set(paths))
+
+
+def _collect(cb_dir: str) -> Tuple[Dict, List[Tuple[str, bytes]]]:
+    """The manifest and the frame files ``[(path, bytes)]`` of ``cb_dir``.
+
+    Everything is read and checked here, and nothing is written: the tables
+    (``PB.load_tables``), ``checks.md``, every figure and every sidecar.
+    """
+    tables = PB.load_tables(cb_dir)
+    meta = tables['meta']
+    split_names = [split['name'] for split in tables['splits']]
+    predictions = CB.prediction_views(split_names)
+    names = tables['names']
+    manifest = dict(
+        title=TITLE,
+        created=datetime.datetime.now().astimezone().isoformat(
+            timespec='seconds'),
+        run=dict(limit=meta['limit'], n_resamples=meta['n_resamples'],
+                 seed=meta['seed']),
+        checks=_read_checks(tables['checks'], meta['checks']['n_fail']),
+        colours=dict(CB.COLOURS), class_codes=dict(SITE_CLASS),
+        outcome_codes=dict(SITE_OUTCOME), half_extent=HALF_EXTENT,
+        headline=_headline(tables['verdicts']),
+        sets={key: dict(label=PB.SET_NAMES[key],
+                        **{field: meta['sets'][key][field]
+                           for field in SET_FIELDS})
+              for key in CB.SET_KEYS},
+        prediction_views=predictions, views=_views(tables), frames=[],
+        tables=_tables(tables), bands=list(CB.BAND_NAMES),
+        profile={key: {name: [_number(tables['metrics'][key, name,
+                                                        band]['auroc'])
+                              for band in CB.BAND_NAMES]
+                       for name in names}
+                 for key in CB.SET_KEYS},
+        plots={kind: {key: f'{PLOTS_DIR}/{key}/{kind}.png'
+                      for key in CB.SET_KEYS}
+               for kind in ('summary', 'profile')})
+    missing = [path for path in _figure_paths(manifest)
+               if not osp.isfile(osp.join(cb_dir, *path.split('/')))]
+    if missing:
+        raise FileNotFoundError(
+            f'{cb_dir} lacks {len(missing)} figures ({", ".join(missing[:3])}'
+            f'{", ..." if len(missing) > 3 else ""}): run '
+            'plot_center_boundary.py first')
+
+    ranks = [sample['rank'] for sample in meta['samples']]
+    if len(set(ranks)) != len(ranks):
+        raise ValueError(f'meta.json gives one rank to two samples: {ranks}')
+    files = []
+    for sample in meta['samples']:
+        record, data = _frame(cb_dir, sample, predictions,
+                              meta['tau95'][sample['set']])
+        manifest['frames'].append(record)
+        files.append((record['file'], data))
+    return manifest, files
+
+
+def build_manifest(cb_dir: str) -> Dict:
+    """The manifest of the site of ``cb_dir``; see the module docstring.
+
+    It reads and checks every input of the site, the sidecars included, as
+    ``build_site`` does, and writes nothing. The frames come from
+    ``meta.json``'s ``samples``, in rank order, never from a glob of
+    ``samples/``. A missing input raises ``FileNotFoundError`` and an input
+    from another run ``ValueError``.
+    """
+    return _collect(cb_dir)[0]
+
+
+def _ensure_free(site: str) -> None:
+    """Raise ``FileExistsError`` unless ``site`` is missing or empty."""
+    if osp.isdir(site):
+        entries = os.listdir(site)
+        if entries:
+            raise FileExistsError(
+                f'{site} is not empty ({len(entries)} entries): a build over '
+                'the files of an earlier one would mix two runs; remove or '
+                'rename it first')
+    elif osp.lexists(site):
+        raise FileExistsError(f'{site} exists and is not a folder')
+
+
+def build_site(cb_dir: str) -> str:
+    """Write ``<cb_dir>/site/``, the website, and return its path.
+
+    ``cb_dir`` is the output folder of ``center_boundary.py`` after
+    ``plot_center_boundary.py`` drew its figures. In this order:
+
+    1. a ``cb_dir`` or a ``site/`` under the data raises ``ValueError``
+       (``ensure_outside_data``, links followed), a missing ``cb_dir``
+       ``FileNotFoundError``, and a ``site/`` that holds anything
+       ``FileExistsError``;
+    2. a ``cb_dir`` without ``plots/`` raises ``FileNotFoundError`` (run
+       ``plot_center_boundary.py`` first);
+    3. every input is read and checked (``build_manifest``), and a missing
+       figure or sidecar raises ``FileNotFoundError``. Each sidecar's
+       ``prediction_views`` must be the manifest's, in order;
+    4. the frame files, the figures, ``index.html`` and ``decode.js`` are
+       written, and ``manifest.json`` last.
+
+    Nothing is written before step 4.
+    """
+    site = osp.join(cb_dir, SITE_DIR)
+    CB.ensure_outside_data(cb_dir, CB.DATA_ROOT)
+    CB.ensure_outside_data(site, CB.DATA_ROOT)
+    if not osp.isdir(cb_dir):
+        raise FileNotFoundError(f'the folder {cb_dir} does not exist')
+    _ensure_free(site)
+    if not osp.isdir(osp.join(cb_dir, PLOTS_DIR)):
+        raise FileNotFoundError(
+            f'{cb_dir} has no {PLOTS_DIR}/ folder: run '
+            'plot_center_boundary.py first')
+    sources = [osp.join(_HERE, SITE_DIR, name) for name in PAGE_FILES]
+    missing = [path for path in sources if not osp.isfile(path)]
+    if missing:
+        raise FileNotFoundError(f'the page files {missing} do not exist')
+    manifest, files = _collect(cb_dir)
+
+    os.makedirs(osp.join(site, FRAMES_DIR), exist_ok=True)
+    for path, data in files:
+        with open(osp.join(site, *path.split('/')), 'xb') as fh:
+            fh.write(data)
+    for path in _figure_paths(manifest):
+        target = osp.join(site, *path.split('/'))
+        os.makedirs(osp.dirname(target), exist_ok=True)
+        shutil.copyfile(osp.join(cb_dir, *path.split('/')), target)
+    for source, name in zip(sources, PAGE_FILES):
+        shutil.copyfile(source, osp.join(site, name))
+    # last: a site without its manifest is one whose build did not finish
+    with open(osp.join(site, MANIFEST), 'x') as fh:
+        json.dump(manifest, fh, indent=1, allow_nan=False)
+        fh.write('\n')
+    return site
+
+
+# ------------------------------------------------------------ command line
+def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description='Build the private website of the center/boundary '
+                    'analysis, CB_DIR/site/ (index.html, decode.js, '
+                    'manifest.json, frames/ and plots/), from the outputs of '
+                    'center_boundary.py and plot_center_boundary.py.')
+    parser.add_argument('cb_dir', nargs='?', default=DEFAULT_CB_DIR,
+                        help='the output folder of center_boundary.py '
+                             '(default: %(default)s)')
+    return parser.parse_args(argv)
+
+
+def _folder_size(folder: str) -> Tuple[int, int]:
+    """The number of files under ``folder`` and their bytes."""
+    sizes = [osp.getsize(osp.join(root, name))
+             for root, _, names in os.walk(folder) for name in names]
+    return len(sizes), sum(sizes)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """The command line: ``build_site``, then a line on what it wrote.
+
+    It prints the number and size of the frame files, of the figures and of
+    the whole site, then the status line of ``checks.md``, and returns 0.
+    """
+    args = _parse_args(argv)
+    site = build_site(args.cb_dir)
+    with open(osp.join(site, MANIFEST)) as fh:
+        manifest = json.load(fh)
+    n_frames, frame_bytes = _folder_size(osp.join(site, FRAMES_DIR))
+    n_figures, figure_bytes = _folder_size(osp.join(site, PLOTS_DIR))
+    n_files, total = _folder_size(site)
+    print(f'{site}: {n_files} files, {total / 1e6:.1f} MB; {n_frames} '
+          f'frames, {frame_bytes / 1e6:.1f} MB; {n_figures} figures, '
+          f'{figure_bytes / 1e6:.1f} MB', flush=True)
+    print(f"checks: {manifest['checks']['status']}", flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

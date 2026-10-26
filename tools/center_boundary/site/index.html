@@ -1,0 +1,1331 @@
+<title>Center or Boundary</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+/* Layout: one wide column (up to 1480px) so that the point views and the score figures get room, with running
+   text kept near 70ch. Each view is a two-up pair, ground truth or center/boundary on the left and the chosen
+   prediction on the right; the pairs stack on phones. */
+:root {
+  --bg: #f3f4f6;
+  --panel: #ffffff;
+  --fg: #171a20;
+  --muted: #566070;
+  --line: #d6dbe2;
+  --hover: #eef1f6;
+  --accent: #1a5fd0;
+  --warm: #a3470f;
+  --fail: #c21f1f;
+  --fail-bg: #fdeeee;
+  --scrim: rgba(14, 16, 20, 0.92);
+  --scrim-fg: #f2f4f7;
+  /* The views are drawn on white in both themes, as in the preview and the PLY viewer. */
+  --canvas: #ffffff;
+  /* Point colours, the same in both themes. The page sets them again from manifest.json. */
+  --pt-id: #2ca02c;
+  --pt-ood: #1a5fd0;
+  --pt-ign: #bdbdbd;
+  --pt-idb: #ff8c00;
+  --pt-oodb: #d61ad6;
+  --pt-fp: #e41a1c;
+  --pt-fn: #e6ab02;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111419; --panel: #191d24; --fg: #e6e8ec; --muted: #a0a7b4; --line: #2c323c; --hover: #20252d;
+    --accent: #84aaff; --warm: #f0a46c; --fail: #ff8f8f; --fail-bg: #35191b;
+    --scrim: rgba(4, 5, 7, 0.94); --scrim-fg: #f2f4f7;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111419; --panel: #191d24; --fg: #e6e8ec; --muted: #a0a7b4; --line: #2c323c; --hover: #20252d;
+  --accent: #84aaff; --warm: #f0a46c; --fail: #ff8f8f; --fail-bg: #35191b;
+  --scrim: rgba(4, 5, 7, 0.94); --scrim-fg: #f2f4f7;
+  color-scheme: dark;
+}
+
+[hidden] { display: none !important; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
+body::before {
+  content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10;
+  background: var(--bg);
+}
+.wrap {
+  max-width: 1480px; margin: 0 auto; display: grid; gap: 44px;
+  padding-block: 28px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.wrap > * { min-width: 0; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(30px, 4.4vw, 42px); font-weight: 600; line-height: 1.1; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 600; line-height: 1.2; }
+h3 { font-size: 17px; font-weight: 600; line-height: 1.3; }
+p { margin: 0; }
+.prose { max-width: 72ch; display: grid; gap: 10px; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 16.5px; }
+.muted { color: var(--muted); }
+.small { font-size: 13.5px; }
+.strong { font-weight: 600; }
+code, .mono { font-family: var(--font-mono); font-size: 0.92em; }
+kbd {
+  font-family: var(--font-mono); font-size: 0.85em; border: 1px solid var(--line); border-bottom-width: 2px;
+  border-radius: 4px; padding: 0 5px; background: var(--panel);
+}
+section { display: grid; gap: 16px; min-width: 0; }
+
+header { display: grid; gap: 16px; }
+
+/* The checks head the page; a FAIL turns the whole box red. */
+.checks {
+  border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+  padding: 12px 16px; display: grid; gap: 6px;
+}
+.checks.has-fail { border-color: var(--fail); background: var(--fail-bg); }
+.checks-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.checks-label { font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.checks-status { font-family: var(--font-display); font-size: 19px; font-weight: 600; }
+.has-fail .checks-status { color: var(--fail); }
+.checks summary { cursor: pointer; font-size: 13.5px; color: var(--muted); width: fit-content; }
+.checks summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.check-list { list-style: none; margin: 8px 0 2px; padding: 0; display: grid; gap: 6px; }
+.check { display: grid; grid-template-columns: 5.8em minmax(0, 1fr); gap: 10px; font-size: 13.5px; }
+.check-status { font-family: var(--font-mono); font-size: 12px; font-weight: 500; padding-top: 1px; }
+.check-text { overflow-wrap: anywhere; }
+.check-fail .check-status, .check-fail .check-text strong { color: var(--fail); }
+.check-not-run .check-status, .check-exempt .check-status { color: var(--muted); }
+.note {
+  border-left: 3px solid var(--warm); padding: 4px 0 4px 14px; max-width: 80ch; font-size: 14.5px;
+}
+
+.rule {
+  border-left: 3px solid var(--accent); padding-block: 4px; padding-left: 16px;
+  display: grid; gap: 8px; max-width: 76ch;
+}
+
+/* Results */
+.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.tile {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 14px 16px; display: grid; gap: 2px; align-content: start;
+}
+.tile-n { font-family: var(--font-display); font-size: 36px; font-weight: 600; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.tile-pos .tile-n { color: var(--accent); }
+.tile-neg .tile-n { color: var(--warm); }
+.tile-label { font-weight: 600; }
+.tile-note { font-size: 13px; color: var(--muted); }
+.refs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 14.5px; }
+.pill {
+  display: inline-block; font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.03em; line-height: 1.6;
+  border: 1px solid currentColor; border-radius: 999px; padding: 0 8px; white-space: nowrap;
+}
+.pill-pos { color: var(--accent); }
+.pill-neg { color: var(--warm); }
+.pill-mid { color: var(--muted); }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); }
+.tabs [role="tab"] {
+  font: inherit; font-weight: 500; background: none; border: 0; border-bottom: 2px solid transparent;
+  color: var(--muted); padding: 8px 14px; margin-bottom: -1px; cursor: pointer;
+}
+.tabs [role="tab"][aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+.tabs [role="tab"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.set-panel { display: grid; gap: 22px; padding-top: 18px; min-width: 0; }
+.set-panel > * { min-width: 0; }
+
+.stats { display: grid; gap: 10px 22px; margin: 0; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.stats div { display: grid; gap: 2px; min-width: 0; }
+.stats dt { font-size: 12px; color: var(--muted); letter-spacing: 0.02em; }
+.stats dd { margin: 0; font-family: var(--font-mono); font-size: 15px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.fig { margin: 0; display: grid; gap: 8px; min-width: 0; }
+.fig figcaption { font-size: 13.5px; color: var(--muted); max-width: 90ch; }
+.figure-shot {
+  display: block; padding: 0; margin: 0; border: 0; background: none; color: inherit; font: inherit;
+  cursor: zoom-in; min-width: 0; text-align: left;
+}
+.figure-shot img {
+  display: block; width: 100%; height: auto; background: var(--canvas);
+  border: 1px solid var(--line); border-radius: 6px;
+}
+.figure-shot:hover img { border-color: var(--accent); }
+.figure-shot:focus-visible { outline: none; }
+.figure-shot:focus-visible img { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+table.data { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+.data th, .data td { padding: 5px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; vertical-align: top; }
+.data thead th { font-size: 12px; font-weight: 600; color: var(--muted); vertical-align: bottom; }
+.data thead th.group { text-align: center; }
+.data .score { text-align: left; white-space: normal; min-width: 12em; }
+.data tbody tr:hover td { background: var(--hover); }
+.data tr.ref-last td { border-bottom: 2px solid var(--muted); }
+.data tbody tr:last-child td { border-bottom: 0; }
+.data .ci { font-family: var(--font-mono); font-size: 12px; }
+.data .dim { color: var(--muted); }
+.data .cut { border-left: 2px dashed var(--muted); }
+.side { display: block; font-size: 12px; color: var(--muted); }
+.link {
+  font: inherit; font-family: var(--font-mono); font-size: 12.5px; color: var(--accent); background: none;
+  border: 0; padding: 0; cursor: zoom-in; text-decoration: underline; text-underline-offset: 2px; text-align: left;
+}
+.link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+details.more > summary { cursor: pointer; font-size: 14px; color: var(--muted); width: fit-content; }
+details.more > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+details.more[open] > summary { margin-bottom: 10px; }
+
+/* Legend: one card per kind of view, as in the PLY files */
+.legend { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+.view {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 16px 18px; display: grid; gap: 10px; align-content: start; min-width: 0;
+}
+.view .folder { font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.view ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.view li { display: flex; align-items: center; gap: 10px; }
+.view .about { font-size: 13px; color: var(--muted); }
+.sw { width: 14px; height: 14px; border-radius: 3px; background: var(--c); flex: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12); }
+
+/* Samples */
+.controls {
+  display: flex; flex-wrap: wrap; align-items: end; gap: 12px 24px;
+  padding-block: 12px; border-bottom: 1px solid var(--line); background: var(--bg);
+}
+@media (min-width: 760px) {
+  .controls { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; }
+}
+.ctl { display: grid; gap: 4px; min-width: 0; }
+.ctl-frame { flex: 1 1 340px; }
+.ctl-view { flex: 2 1 420px; }
+.ctl-label { font-size: 12px; color: var(--muted); letter-spacing: 0.02em; }
+.picker { display: flex; gap: 6px; min-width: 0; }
+.picker select {
+  flex: 1 1 auto; min-width: 0; width: 100%; font: inherit; font-size: 14px; padding: 6px 8px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg);
+}
+.btn {
+  font: inherit; font-size: 14px; line-height: 1.4; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--fg); padding: 5px 11px; cursor: pointer; flex: none;
+}
+.btn:hover { border-color: var(--accent); }
+.btn:focus-visible, .picker select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; width: fit-content; }
+.seg button { font: inherit; font-size: 14px; border: 0; background: var(--panel); color: var(--fg); padding: 6px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.keys { font-size: 12px; color: var(--muted); }
+
+.frame-head { display: grid; gap: 12px; }
+.facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: 14px; }
+.facts .count { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 13px; font-variant-numeric: tabular-nums; }
+.status { font-size: 14px; color: var(--muted); min-height: 1.55em; }
+
+.pairs { display: grid; gap: 30px; }
+figure.pair { margin: 0; display: grid; gap: 10px; min-width: 0; }
+figure.pair figcaption { display: grid; gap: 3px; max-width: 90ch; }
+figure.pair figcaption p { color: var(--muted); font-size: 14px; }
+.two { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
+@media (max-width: 760px) { .two { grid-template-columns: 1fr; } }
+.shot {
+  display: grid; gap: 6px; padding: 0; margin: 0; border: 0; background: none; color: inherit;
+  font: inherit; text-align: left; cursor: zoom-in; min-width: 0;
+}
+.shot canvas {
+  width: 100%; height: auto; display: block; background: var(--canvas);
+  border: 1px solid var(--line); border-radius: 6px;
+}
+.shot span { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.shot:hover canvas { border-color: var(--accent); }
+.shot:focus-visible { outline: none; }
+.shot:focus-visible canvas { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pairs[aria-busy="true"] canvas { opacity: 0.4; }
+
+.about-view {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 16px 18px; display: grid; gap: 14px; min-width: 0;
+}
+.about-view .table-wrap { border: 0; border-radius: 0; background: none; }
+.mini { max-width: 640px; }
+
+.error {
+  border: 1px solid var(--fail); background: var(--fail-bg); border-radius: 8px;
+  padding: 14px 16px; display: grid; gap: 8px; max-width: 90ch;
+}
+.error-title { color: var(--fail); font-weight: 600; }
+.error .btn { justify-self: start; }
+
+footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px solid var(--line); padding-top: 18px; display: grid; gap: 6px; }
+
+/* Full-size viewer */
+.lightbox {
+  position: fixed; inset: 0; z-index: 20; background: var(--scrim); color: var(--scrim-fg);
+  display: flex; flex-direction: column; gap: 10px;
+  padding-top: calc(12px + env(safe-area-inset-top, 0px));
+  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.lb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.lb-title { font-size: 14px; flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.lb-modes { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.lb-bar button {
+  font: inherit; font-size: 13.5px; color: var(--scrim-fg); background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 6px; padding: 5px 12px; cursor: pointer;
+}
+.lb-bar button[aria-pressed="true"] { background: var(--scrim-fg); color: #111419; border-color: var(--scrim-fg); }
+.lb-bar button:focus-visible { outline: 2px solid #84aaff; outline-offset: 2px; }
+.lb-stage { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: auto; }
+.lb-stage img, .lb-stage canvas {
+  max-width: 100%; max-height: 100%; object-fit: contain; background: var(--canvas); border-radius: 4px; cursor: zoom-in;
+}
+.lb-actual .lb-stage { align-items: flex-start; justify-content: flex-start; }
+.lb-actual .lb-stage img, .lb-actual .lb-stage canvas { max-width: none; max-height: none; cursor: zoom-out; }
+.lb-hint { font-size: 12.5px; opacity: 0.75; }
+</style>
+
+<div class="wrap">
+  <header>
+    <div id="checks" class="checks" role="region" aria-labelledby="checks-label">
+      <div class="checks-head">
+        <span id="checks-label" class="checks-label">Checks</span>
+        <span id="checks-status" class="checks-status">reading manifest.json</span>
+      </div>
+      <details id="checks-details">
+        <summary>Every check of <code>checks.md</code></summary>
+        <ul id="checks-lines" class="check-list"></ul>
+      </details>
+    </div>
+    <p id="run-note" class="note" hidden></p>
+    <div id="fatal" class="error" role="alert" hidden></div>
+    <p class="eyebrow">DSO · P3Former · out-of-distribution scores</p>
+    <h1>Center or boundary</h1>
+    <div class="prose">
+      <p class="lede">Do ID and OOD scores separate better at object centers than at object boundaries? This page answers it for flat MSP, flat Energy and the Group MSP <i>g</i> of each robust two-group class split, on DSO Test and Cetran.</p>
+      <p class="muted">For a split into sides A and B, <i>g</i> = min(P<sub>A</sub>, P<sub>B</sub>), the softmax mass on the weaker side. Every score here is higher for points that look more OOD.</p>
+    </div>
+  </header>
+
+  <section class="rule" aria-labelledby="rule-h">
+    <h2 id="rule-h">The boundary rule and the verdict</h2>
+    <p>A point is <strong>boundary</strong> when a point with another label lies within <strong>0.5&nbsp;m</strong> of it in 3D, and <strong>center</strong> otherwise. The labels are the 24 ID classes, one OOD label (Stop and Others) and ignored, so two cars side by side make no boundary.</p>
+    <p>The verdict was fixed before any score was looked at. On each of Test and Cetran, a score is <em>center</em> when the 95% block-bootstrap intervals of ΔJ and ΔAUROC (center minus boundary) both lie above 0, <em>boundary</em> when both lie below 0, and <em>unclear</em> otherwise. It <em>supports</em> the hypothesis when it is center on both sets, <em>contradicts</em> it when it is boundary on both, and is <em>mixed</em> otherwise.</p>
+    <p class="muted">J = KL(ID‖OOD) + KL(OOD‖ID) in nats, on bins fixed for each score and set. Test + Cetran is shown but does not vote, and AP and FPR@95 never vote.</p>
+  </section>
+
+  <section id="results" aria-labelledby="results-h">
+    <h2 id="results-h">Results</h2>
+    <p id="headline-intro" class="muted">Reading the verdicts.</p>
+    <div id="headline" class="tiles"></div>
+    <div id="headline-refs" class="refs"></div>
+    <div id="set-tabs" class="tabs" role="tablist" aria-label="Set"></div>
+    <div id="set-panels"></div>
+  </section>
+
+  <section aria-labelledby="legend-h">
+    <h2 id="legend-h">Colours of the views</h2>
+    <div class="legend">
+      <div class="view">
+        <span class="folder">000_gt</span>
+        <h3>Ground truth</h3>
+        <ul>
+          <li><span class="sw" style="--c: var(--pt-id)"></span>ID</li>
+          <li><span class="sw" style="--c: var(--pt-ood)"></span>OOD (Stop, Others)</li>
+          <li><span class="sw" style="--c: var(--pt-ign)"></span>Ignored</li>
+        </ul>
+      </div>
+      <div class="view">
+        <span class="folder">001_region</span>
+        <h3>Center / boundary</h3>
+        <ul>
+          <li><span class="sw" style="--c: var(--pt-id)"></span>ID, center</li>
+          <li><span class="sw" style="--c: var(--pt-idb)"></span>ID, boundary</li>
+          <li><span class="sw" style="--c: var(--pt-ood)"></span>OOD, center</li>
+          <li><span class="sw" style="--c: var(--pt-oodb)"></span>OOD, boundary</li>
+          <li><span class="sw" style="--c: var(--pt-ign)"></span>Ignored</li>
+        </ul>
+      </div>
+      <div class="view">
+        <span class="folder">002_flat-msp, 003_s0.1.3.5.10.16, … (one per split)</span>
+        <h3>Prediction at τ95</h3>
+        <ul>
+          <li><span class="sw" style="--c: var(--pt-id)"></span>TN: ID point kept as ID</li>
+          <li><span class="sw" style="--c: var(--pt-ood)"></span>TP: OOD point caught</li>
+          <li><span class="sw" style="--c: var(--pt-fp)"></span>FP: ID point flagged as OOD</li>
+          <li><span class="sw" style="--c: var(--pt-fn)"></span>FN: OOD point missed</li>
+          <li><span class="sw" style="--c: var(--pt-ign)"></span>Ignored</li>
+        </ul>
+        <p class="about">A point is predicted OOD when its score is at least τ95, the threshold that 95% of the OOD points of the frame's set reach. Correct points keep their ground-truth colour, so only the errors change against <code>000_gt</code>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="samples" aria-labelledby="samples-h">
+    <h2 id="samples-h">Sample frames</h2>
+    <div class="prose">
+      <p id="samples-intro">The frames were picked from the labels alone, before any score was looked at: in each sequence the frame with the most OOD points and the frame at the median OOD count, plus the two frames of the 2026-10-23 preview. Click a view to enlarge it.</p>
+    </div>
+    <div id="controls" class="controls" role="group" aria-label="Frame and colouring">
+      <div class="ctl ctl-frame">
+        <label class="ctl-label" for="frame-pick">Frame</label>
+        <div class="picker">
+          <button id="frame-prev" class="btn" type="button" aria-label="Previous frame">‹</button>
+          <select id="frame-pick"></select>
+          <button id="frame-next" class="btn" type="button" aria-label="Next frame">›</button>
+        </div>
+        <span class="keys"><kbd>[</kbd> <kbd>]</kbd> step the frame</span>
+      </div>
+      <div class="ctl">
+        <span id="left-label" class="ctl-label">Left</span>
+        <div class="seg" role="group" aria-labelledby="left-label">
+          <button id="left-gt" type="button" data-left="gt" aria-pressed="true">Ground truth</button>
+          <button id="left-region" type="button" data-left="region" aria-pressed="false">Center / boundary</button>
+        </div>
+        <span class="keys">&nbsp;</span>
+      </div>
+      <div class="ctl ctl-view">
+        <label class="ctl-label" for="view-pick">Right: prediction at τ95</label>
+        <div class="picker">
+          <button id="view-prev" class="btn" type="button" aria-label="Previous colouring">‹</button>
+          <select id="view-pick"></select>
+          <button id="view-next" class="btn" type="button" aria-label="Next colouring">›</button>
+        </div>
+        <span class="keys"><kbd>P</kbd> <kbd>N</kbd> step the colouring</span>
+      </div>
+    </div>
+
+    <div class="frame-head">
+      <p id="frame-eyebrow" class="eyebrow"></p>
+      <h3 id="frame-title"></h3>
+      <dl id="frame-stats" class="stats"></dl>
+      <div id="view-facts" class="facts"></div>
+      <p id="frame-status" class="status" aria-live="polite"></p>
+    </div>
+
+    <div id="frame-error" class="error" role="alert" hidden></div>
+    <div id="pairs" class="pairs"></div>
+
+    <div id="about-view" class="about-view"></div>
+  </section>
+
+  <footer id="footer">
+    <p>The views are drawn in the browser from <code>frames/NN.bin</code>: every point within ±45 m of the sensor and every point of the close-up window, in centimetres, with one class byte and two bits per prediction view. The cameras follow the 2026-10-23 preview: orthographic, on white.</p>
+    <p id="built"></p>
+  </footer>
+</div>
+
+<div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-labelledby="lb-title" hidden>
+  <div class="lb-bar">
+    <span id="lb-title" class="lb-title"></span>
+    <span id="lb-modes" class="lb-modes">
+      <button type="button" data-mode="gt" aria-pressed="true">Ground truth</button>
+      <button type="button" data-mode="region" aria-pressed="false">Center / boundary</button>
+      <button type="button" data-mode="pred" aria-pressed="false">Prediction</button>
+    </span>
+    <button id="lb-size" type="button" aria-pressed="false">Actual size</button>
+    <button id="lb-close" type="button">Close</button>
+  </div>
+  <div id="lb-stage" class="lb-stage">
+    <canvas id="lb-canvas" hidden></canvas>
+    <img id="lb-img" alt="" hidden>
+  </div>
+  <p id="lb-hint" class="lb-hint"></p>
+</div>
+
+<script src="decode.js"></script>
+<script>
+/* The page of the center/boundary website. It reads manifest.json, then draws each sample frame from
+ * frames/NN.bin, decoded by decode.js (window.CBDecode). The drawing functions are pure and need no DOM, so
+ * that they can be run under node: there the script exports them and stops.
+ */
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ cameras
+  // The three views of a frame, as .claude/memory.md ("Point-cloud preview images") gives them: the pixel
+  // width of each, and the size s of its matplotlib marker (points^2 at 200 dpi).
+  var PANELS = [
+    {key: '3d', title: 'Close-up in 3D', width: 1300, s: 1.2,
+     about: 'The close-up window seen from the sensor toward the object, 25° down, orthographic. Farther points are drawn first, so nearer ones cover them.'},
+    {key: 'top', title: 'Close-up from above', width: 1100, s: 1.6,
+     about: 'The same window from above, x to the right and y up. Higher points are drawn on top. The triangle is the sensor when it lies in the window, and the bar is 2 m.'},
+    {key: 'whole', title: 'Whole frame from above', width: 1400, s: 0.25,
+     about: '±45 m around the sensor. The dashed square is the close-up window, and the bar is 10 m.'}
+  ];
+  var PANEL = {};
+  PANELS.forEach(function (panel) { PANEL[panel.key] = panel; });
+  var DOWN = 25 * Math.PI / 180;     // the 3D camera looks this far down
+  var MIN_ASPECT = 0.3, MAX_ASPECT = 1.5;   // height / width of the 3D view, kept sane
+  var INK = '#000000', HALO = '#ffffff', WHITE32 = 0xffffffff;
+  // The palette of the views; manifest.json gives the colour of each.
+  var PALETTE_KEYS = ['ignored', 'id', 'ood', 'id_boundary', 'ood_boundary', 'fp', 'fn'];
+  var CLASS_MODES = {gt: 'Ground truth', region: 'Center / boundary'};
+
+  // ----------------------------------------------------------- pure functions
+  // The pixels of a dot: those within half its diameter of the point's pixel. A marker of size s is sqrt(s)
+  // points across, sqrt(s) * 200 / 72 pixels at 200 dpi: 3.0 px for s = 1.2, 3.5 for 1.6, 1.4 for 0.25.
+  function stamp(s) {
+    var r = Math.sqrt(s) * 200 / 72 / 2, n = Math.floor(r), out = [];
+    for (var dy = -n; dy <= n; dy++) {
+      for (var dx = -n; dx <= n; dx++) {
+        if (dx * dx + dy * dy <= r * r) out.push(dx, dy);
+      }
+    }
+    return new Int8Array(out);
+  }
+
+  // The q-th percentile of values, interpolated linearly as numpy does by default.
+  function percentile(values, q) {
+    var sorted = new Float64Array(values).sort();
+    if (sorted.length === 0) return NaN;
+    var at = q / 100 * (sorted.length - 1), lo = Math.floor(at), hi = Math.ceil(at);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (at - lo);
+  }
+
+  function clampPixel(value, size) {
+    return value < 0 ? 0 : (value >= size ? size - 1 : value);
+  }
+
+  // A view from above of the points idx (in drawing order), over [x0, x1] x [y0, y1] in centimetres, x to the
+  // right and y up, on a square canvas of the given width.
+  function planView(idx, X, Y, x0, x1, y0, y1, width, dot) {
+    var m = idx.length, px = new Int16Array(m), py = new Int16Array(m);
+    var sx = width / (x1 - x0), sy = width / (y1 - y0);
+    for (var k = 0; k < m; k++) {
+      var i = idx[k];
+      px[k] = clampPixel(Math.floor((X[i] - x0) * sx), width);
+      py[k] = clampPixel(Math.floor((y1 - Y[i]) * sy), width);
+    }
+    return {width: width, height: width, order: idx, px: px, py: py, dot: dot,
+            x0: x0, x1: x1, y0: y0, y1: y1};
+  }
+
+  // The 3D close-up of the points idx: an orthographic camera at the sensor that looks toward the window
+  // centre (azimuth theta) and DOWN below the horizon. With f = (cos t cos d, sin t cos d, -sin d), the right
+  // r = f x z / |f x z| = (sin t, -cos t, 0) and the up u = r x f = (cos t sin d, sin t sin d, cos d), a point p
+  // is drawn at (p.r, p.u), the farthest (largest p.f) first. The limits are the 0.5-99.5th percentiles of p.r
+  // and the 0.5-99.8th of p.u, padded by 3%; points outside them are not drawn.
+  function sideView(idx, X, Y, Z, theta, width, dot) {
+    var ct = Math.cos(theta), st = Math.sin(theta), cd = Math.cos(DOWN), sd = Math.sin(DOWN);
+    var m = idx.length, across = new Float64Array(m), up = new Float64Array(m), depth = new Float64Array(m);
+    for (var k = 0; k < m; k++) {
+      var i = idx[k], x = X[i] / 100, y = Y[i] / 100, z = Z[i] / 100, ahead = x * ct + y * st;
+      across[k] = x * st - y * ct;
+      up[k] = ahead * sd + z * cd;
+      depth[k] = ahead * cd - z * sd;
+    }
+    var h0 = percentile(across, 0.5), h1 = percentile(across, 99.5);
+    var v0 = percentile(up, 0.5), v1 = percentile(up, 99.8);
+    var padH = 0.03 * (h1 - h0), padV = 0.03 * (v1 - v0);
+    h0 -= padH; h1 += padH; v0 -= padV; v1 += padV;
+    if (!(h1 > h0) || !(v1 > v0)) {
+      return {width: width, height: Math.round(width * 0.63), order: new Int32Array(0),
+              px: new Int16Array(0), py: new Int16Array(0), dot: dot, empty: true};
+    }
+    // equal scales on both axes; an extreme shape widens the shorter range instead of distorting
+    var aspect = (v1 - v0) / (h1 - h0), mid, half;
+    if (aspect > MAX_ASPECT) {
+      mid = (h0 + h1) / 2; half = (v1 - v0) / MAX_ASPECT / 2; h0 = mid - half; h1 = mid + half;
+    } else if (aspect < MIN_ASPECT) {
+      mid = (v0 + v1) / 2; half = (h1 - h0) * MIN_ASPECT / 2; v0 = mid - half; v1 = mid + half;
+    }
+    var height = Math.round(width * (v1 - v0) / (h1 - h0));
+    var byDepth = new Uint32Array(m);
+    for (k = 0; k < m; k++) byDepth[k] = k;
+    byDepth.sort(function (a, b) { return depth[b] - depth[a]; });
+    var order = new Int32Array(m), px = new Int16Array(m), py = new Int16Array(m), kept = 0;
+    var sx = width / (h1 - h0), sy = height / (v1 - v0);
+    for (k = 0; k < m; k++) {
+      var j = byDepth[k];
+      var cx = Math.floor((across[j] - h0) * sx), cy = Math.floor((v1 - up[j]) * sy);
+      if (cx < 0 || cx >= width || cy < 0 || cy >= height) continue;
+      order[kept] = idx[j]; px[kept] = cx; py[kept] = cy; kept++;
+    }
+    return {width: width, height: height, order: order.subarray(0, kept), px: px.subarray(0, kept),
+            py: py.subarray(0, kept), dot: dot, h0: h0, h1: h1, v0: v0, v1: v1};
+  }
+
+  // The three views of a decoded frame. halfExtent (metres) bounds the whole-frame view: the frame file also
+  // holds the points of the close-up window beyond it, which only the close-ups draw. win is {cx, cy, h} in
+  // metres. A point's order in the file is its drawing order from above: by z, so higher points come last.
+  function frameGeometry(f, win, halfExtent) {
+    var n = f.n, X = f.x, Y = f.y, Z = f.z;
+    var half = Math.round(halfExtent * 100);
+    var cx = win.cx * 100, cy = win.cy * 100, hw = win.h * 100;
+    var whole = new Int32Array(n), inWindow = new Int32Array(n), nWhole = 0, nWindow = 0;
+    for (var i = 0; i < n; i++) {
+      var x = X[i], y = Y[i];
+      if (x >= -half && x <= half && y >= -half && y <= half) whole[nWhole++] = i;
+      if (Math.abs(x - cx) <= hw && Math.abs(y - cy) <= hw) inWindow[nWindow++] = i;
+    }
+    whole = whole.subarray(0, nWhole);
+    inWindow = inWindow.subarray(0, nWindow);
+    return {
+      '3d': sideView(inWindow, X, Y, Z, Math.atan2(cy, cx), PANEL['3d'].width, stamp(PANEL['3d'].s)),
+      top: planView(inWindow, X, Y, cx - hw, cx + hw, cy - hw, cy + hw, PANEL.top.width, stamp(PANEL.top.s)),
+      whole: planView(whole, X, Y, -half, half, -half, half, PANEL.whole.width, stamp(PANEL.whole.s)),
+      window: {x0: cx - hw, x1: cx + hw, y0: cy - hw, y1: cy + hw}
+    };
+  }
+
+  function rgba32(hex) {
+    var r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    return ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0;   // the bytes R, G, B, A on a little-endian platform
+  }
+
+  // The tables that colour a point, from the manifest: palette (RGBA as uint32, by palette index), and the
+  // palette index of each class code for the ground truth and the regions, and of each 2-bit outcome.
+  function colourTables(m) {
+    var palette = new Uint32Array(PALETTE_KEYS.length), at = {};
+    PALETTE_KEYS.forEach(function (key, index) {
+      palette[index] = rgba32(m.colours[key]);
+      at[key] = index;
+    });
+    var c = m.class_codes, o = m.outcome_codes;
+    var gt = new Uint8Array(256), region = new Uint8Array(256), pred = new Uint8Array(4);
+    gt[c.ignored] = at.ignored; gt[c.id_center] = at.id; gt[c.id_boundary] = at.id;
+    gt[c.ood_center] = at.ood; gt[c.ood_boundary] = at.ood;
+    region[c.ignored] = at.ignored; region[c.id_center] = at.id; region[c.id_boundary] = at.id_boundary;
+    region[c.ood_center] = at.ood; region[c.ood_boundary] = at.ood_boundary;
+    pred[o.tn] = at.id; pred[o.tp] = at.ood; pred[o.fp] = at.fp; pred[o.fn] = at.fn;
+    return {palette: palette, gt: gt, region: region, pred: pred, ignoredClass: c.ignored,
+            ignored: at.ignored};
+  }
+
+  // The row of the frame files that holds a prediction view: its position in the manifest's prediction_views.
+  // This is the only place that maps a view to its row.
+  function outcomeRow(m, key) {
+    var row = m.prediction_views.indexOf(key);
+    if (row < 0) throw new Error('"' + key + '" is not one of the prediction views of manifest.json');
+    return row;
+  }
+
+  // The palette index of every point of a decoded frame in one colouring: mode 'gt' or 'region' (from the
+  // class of each point) or 'pred' (from the outcome of row `row`). An ignored point is grey in every mode.
+  function colourCodes(f, tables, mode, row) {
+    var n = f.n, cls = f.cls, codes = new Uint8Array(n), i;
+    if (mode === 'gt' || mode === 'region') {
+      var lut = tables[mode];
+      for (i = 0; i < n; i++) codes[i] = lut[cls[i]];
+    } else {
+      for (i = 0; i < n; i++) {
+        codes[i] = cls[i] === tables.ignoredClass ? tables.ignored : tables.pred[f.outcome(row, i)];
+      }
+    }
+    return codes;
+  }
+
+  // Draw the points of one view into an RGBA buffer (uint32 per pixel) of geo.width x geo.height.
+  function paint(buffer, geo, codes, palette) {
+    var W = geo.width, H = geo.height, order = geo.order, px = geo.px, py = geo.py, dot = geo.dot;
+    var m = order.length, nd = dot.length;
+    buffer.fill(WHITE32);
+    for (var k = 0; k < m; k++) {
+      var colour = palette[codes[order[k]]], x = px[k], y = py[k];
+      for (var s = 0; s < nd; s += 2) {
+        var xx = x + dot[s], yy = y + dot[s + 1];
+        if (xx >= 0 && xx < W && yy >= 0 && yy < H) buffer[yy * W + xx] = colour;
+      }
+    }
+  }
+
+  var api = {PANELS: PANELS, PALETTE_KEYS: PALETTE_KEYS, stamp: stamp, percentile: percentile,
+             planView: planView, sideView: sideView, frameGeometry: frameGeometry, colourTables: colourTables,
+             outcomeRow: outcomeRow, colourCodes: colourCodes, paint: paint, rgba32: rgba32};
+  if (typeof document === 'undefined') {    // under node, for the tests
+    if (typeof module !== 'undefined' && module.exports) module.exports = api;
+    return;
+  }
+
+  // ---------------------------------------------------------------- the page
+  function h(tag, props, children) {
+    var node = document.createElement(tag);
+    Object.keys(props || {}).forEach(function (key) {
+      var value = props[key];
+      if (value === null || value === undefined || value === false) return;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key.slice(0, 2) === 'on') node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? '' : String(value));
+    });
+    (children || []).forEach(function (child) {
+      if (child === null || child === undefined || child === false) return;
+      node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    });
+    return node;
+  }
+  function $(id) { return document.getElementById(id); }
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+    return node;
+  }
+  function isNum(x) { return typeof x === 'number' && isFinite(x); }
+  function fixed(x, digits) { return isNum(x) ? x.toFixed(digits) : 'n/a'; }
+  function signed(x, digits) {
+    if (!isNum(x)) return 'n/a';
+    var text = x.toFixed(digits);
+    return text.charAt(0) === '-' ? '−' + text.slice(1) : '+' + text;
+  }
+  function count(n) { return isNum(n) ? Math.round(n).toLocaleString('en-US') : 'n/a'; }
+  function percent(x) { return isNum(x) ? (100 * x).toFixed(1) + '%' : 'n/a'; }
+  function metres(x) { return isNum(x) ? x.toFixed(1).replace('-', '−') : 'n/a'; }
+  function pad(n, width) { var text = String(n); while (text.length < width) text = '0' + text; return text; }
+  // "+0.43 [+0.36, +0.51]" and whether the interval lies wholly above or below 0
+  function interval(b, key, digits) {
+    var value = b[key], lo = b[key + '_lo'], hi = b[key + '_hi'];
+    var bounds = isNum(lo) && isNum(hi) ? signed(lo, digits) + ', ' + signed(hi, digits) : 'n/a';
+    return {text: isNum(value) ? signed(value, digits) + ' [' + bounds + ']' : 'n/a',
+            excludes: (isNum(lo) && lo > 0) || (isNum(hi) && hi < 0)};
+  }
+  var TONE = {center: 'pos', supports: 'pos', boundary: 'neg', contradicts: 'neg', unclear: 'mid', mixed: 'mid'};
+  function pill(verdict) { return h('span', {class: 'pill pill-' + (TONE[verdict] || 'mid'), text: verdict}); }
+  function stat(label, value) { return h('div', null, [h('dt', {text: label}), h('dd', {text: value})]); }
+  var PICKS = {most: 'most OOD points', median: 'median OOD count', preview: 'preview frame'};
+  // The two flat references come first in score order; a line under the last sets them apart in the tables.
+  var DESCRIBE = {'flat-msp': 'flat MSP, u = 1 − max p', 'flat-energy': 'flat Energy, −logsumexp(z)'};
+  var LAST_REFERENCE = 'flat-energy';
+  function sideA(row) { return row.names_A ? 'A: ' + row.names_A.join(', ') : (DESCRIBE[row.score || row.key] || ''); }
+
+  var M = null;          // manifest.json
+  var COLOURS = null;    // colourTables(M)
+  var VIEW = {};         // the views of the manifest by key
+  var state = {frame: 0, left: 'gt', view: null};
+  var current = null;    // the frame on the canvases: {index, f, geo}
+  var loadToken = 0;
+  var cache = {};        // rank -> promise of the decoded frame
+  var canvases = {};     // panel key -> {left, right, leftCaption, rightCaption}
+
+  // ------------------------------------------------------------ start, errors
+  function fatal(error) {
+    var box = $('fatal');
+    clear(box);
+    box.appendChild(h('p', {class: 'error-title', text: 'The page cannot show the results.'}));
+    box.appendChild(h('p', {text: String(error && error.message ? error.message : error)}));
+    box.appendChild(h('p', {class: 'muted', text: 'It reads manifest.json, decode.js and frames/ from its own folder. Rebuild the site with tools/center_boundary/build_center_boundary_site.py and publish all of its files.'}));
+    box.hidden = false;
+    if (!M) {
+      $('checks-status').textContent = 'not shown: manifest.json could not be used';
+      $('checks-details').hidden = true;
+    }
+    $('results').hidden = true;
+    $('samples').hidden = true;
+  }
+
+  function checkManifest(m) {
+    var need = ['checks', 'colours', 'class_codes', 'outcome_codes', 'half_extent', 'headline', 'sets',
+                'prediction_views', 'views', 'frames', 'tables', 'bands', 'profile', 'plots'];
+    var missing = need.filter(function (key) { return !(key in m); });
+    if (missing.length) throw new Error('manifest.json lacks ' + missing.join(', '));
+    PALETTE_KEYS.forEach(function (key) {
+      if (!/^#[0-9a-fA-F]{6}$/.test(m.colours[key] || '')) throw new Error('manifest.json has no colour for ' + key);
+    });
+    var keys = m.views.map(function (view) { return view.key; });
+    var predictions = keys.filter(function (key) { return !(key in CLASS_MODES); });
+    if (keys.indexOf('gt') < 0 || keys.indexOf('region') < 0 ||
+        predictions.join('\n') !== m.prediction_views.join('\n')) {
+      throw new Error('the views of manifest.json are not ground truth, center/boundary and its prediction views in order');
+    }
+    if (!window.CBDecode) throw new Error('decode.js did not load, so no frame can be read');
+  }
+
+  function start(manifest) {
+    checkManifest(manifest);
+    M = manifest;
+    COLOURS = colourTables(M);
+    M.views.forEach(function (view) { VIEW[view.key] = view; });
+    state.view = M.prediction_views[0];
+    var tokens = {id: '--pt-id', ood: '--pt-ood', ignored: '--pt-ign', id_boundary: '--pt-idb',
+                  ood_boundary: '--pt-oodb', fp: '--pt-fp', fn: '--pt-fn'};
+    Object.keys(tokens).forEach(function (key) {
+      document.documentElement.style.setProperty(tokens[key], M.colours[key]);
+    });
+    renderChecks();
+    renderHeadline();
+    renderResults();
+    setupSamples();
+    $('built').textContent = 'Built ' + M.created + ' by tools/center_boundary/build_center_boundary_site.py from the outputs of center_boundary.py and plot_center_boundary.py.';
+  }
+
+  // ------------------------------------------------------------------- checks
+  var CHECK_LINE = /^- (PASS|FAIL|EXEMPT|NOT RUN) ([^:]+): (.*)$/;
+  function renderChecks() {
+    var checks = M.checks, list = clear($('checks-lines'));
+    $('checks').classList.toggle('has-fail', checks.n_fail > 0);
+    $('checks-status').textContent = checks.status;
+    checks.lines.forEach(function (line) {
+      var parts = CHECK_LINE.exec(line), status = parts ? parts[1] : '?';
+      list.appendChild(h('li', {class: 'check check-' + status.toLowerCase().replace(' ', '-')}, [
+        h('span', {class: 'check-status', text: status}),
+        h('span', {class: 'check-text'}, parts ? [h('strong', {text: parts[2]}), ': ' + parts[3]] : [line])
+      ]));
+    });
+    $('checks-details').open = checks.n_fail > 0;
+    var limit = M.run ? M.run.limit : null;
+    if (limit !== null && limit !== undefined) {
+      $('run-note').textContent = 'This is a smoke run (--limit ' + limit + '): it covers the first ' +
+        Math.floor(limit / 2) + ' frames of Test and of Cetran only, so nothing below is a result for the whole sets.';
+      $('run-note').hidden = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ results
+  function renderHeadline() {
+    var hl = M.headline, total = hl.supports + hl.contradicts + hl.mixed;
+    $('headline-intro').textContent = 'The verdicts of the ' + total + ' splits:';
+    var tiles = clear($('headline'));
+    [['supports', 'support the hypothesis', 'center on both Test and Cetran'],
+     ['contradicts', 'contradict it', 'boundary on both Test and Cetran'],
+     ['mixed', 'are mixed', 'any other pair of set verdicts']].forEach(function (item) {
+      tiles.appendChild(h('div', {class: 'tile tile-' + TONE[item[0]]}, [
+        h('span', {class: 'tile-n', text: String(hl[item[0]])}),
+        h('span', {class: 'tile-label', text: item[1]}),
+        h('span', {class: 'tile-note', text: item[2]})
+      ]));
+    });
+    var refs = clear($('headline-refs'));
+    refs.appendChild(h('span', {class: 'muted', text: 'The flat references:'}));
+    [['flat-msp', 'flat MSP'], ['flat-energy', 'flat Energy']].forEach(function (item) {
+      refs.appendChild(h('span', null, [item[1] + ' ', pill(hl[item[0]])]));
+    });
+  }
+
+  function renderResults() {
+    var keys = Object.keys(M.sets), tabs = clear($('set-tabs')), panels = clear($('set-panels'));
+    keys.forEach(function (key, index) {
+      tabs.appendChild(h('button', {
+        id: 'tab-' + key, type: 'button', role: 'tab', 'aria-controls': 'panel-' + key,
+        'aria-selected': String(index === 0), tabindex: index === 0 ? '0' : '-1', text: M.sets[key].label,
+        onclick: function () { selectSet(key); }
+      }));
+      panels.appendChild(h('div', {id: 'panel-' + key, class: 'set-panel', role: 'tabpanel',
+                                   'aria-labelledby': 'tab-' + key, hidden: index !== 0}));
+    });
+    tabs.addEventListener('keydown', function (event) {
+      var at = keys.indexOf(state.set), next = null;
+      if (event.key === 'ArrowRight') next = (at + 1) % keys.length;
+      else if (event.key === 'ArrowLeft') next = (at - 1 + keys.length) % keys.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = keys.length - 1;
+      if (next === null) return;
+      event.preventDefault();
+      selectSet(keys[next]);
+      $('tab-' + keys[next]).focus();
+    });
+    selectSet(keys[0]);
+  }
+
+  function selectSet(key) {
+    state.set = key;
+    Object.keys(M.sets).forEach(function (other) {
+      var tab = $('tab-' + other), panel = $('panel-' + other), on = other === key;
+      tab.setAttribute('aria-selected', String(on));
+      tab.tabIndex = on ? 0 : -1;
+      panel.hidden = !on;
+      if (on && !panel.firstChild) buildSetPanel(other, panel);
+    });
+  }
+
+  function figureButton(path, title) {
+    return h('button', {class: 'figure-shot', type: 'button', 'aria-label': 'Enlarge: ' + title,
+                        onclick: function (event) { openLightbox({type: 'img', src: path, title: title}, event.currentTarget); }},
+             [h('img', {src: path, alt: title, loading: 'lazy'})]);
+  }
+
+  function buildSetPanel(key, panel) {
+    var set = M.sets[key];
+    panel.appendChild(h('dl', {class: 'stats'}, [
+      stat('Frames', count(set.frames)), stat('Points', count(set.points)),
+      stat('ID points', count(set.n_id)), stat('OOD points', count(set.n_ood)),
+      stat('ID points on a boundary', percent(set.boundary_share_id)),
+      stat('OOD points on a boundary', percent(set.boundary_share_ood))
+    ]));
+    if (key === 'test_cetran') {
+      panel.appendChild(h('p', {class: 'muted', text: 'Test + Cetran holds both sets, so it is shown but does not vote.'}));
+    }
+    panel.appendChild(h('figure', {class: 'fig'}, [
+      figureButton(M.plots.summary[key], set.label + ': center against boundary, every score'),
+      h('figcaption', {text: 'Filled dots are center, open dots boundary. The text gives Δ = center − boundary with its 95% interval, in bold when it excludes 0; the letter is the set verdict. Click to enlarge.'})
+    ]));
+    panel.appendChild(h('h3', {text: 'Every score on ' + set.label}));
+    panel.appendChild(h('p', {class: 'muted small', text: 'AUROC, AP and FPR@95 in %, J in nats, ΔAUROC in percentage points. A Δ is in bold when its 95% interval excludes 0. Click a score for its ID and OOD densities.'}));
+    panel.appendChild(scoreTable(key));
+    panel.appendChild(h('h3', {text: 'AUROC by distance to another label'}));
+    panel.appendChild(h('figure', {class: 'fig'}, [
+      figureButton(M.plots.profile[key], set.label + ': AUROC by distance to another label'),
+      h('figcaption', {text: 'Descriptive only: no verdict comes from it. The dashed line is the 0.5 m cut between boundary and center.'})
+    ]));
+    panel.appendChild(h('details', {class: 'more'}, [
+      h('summary', {text: 'AUROC (%) in each distance band, every score'}),
+      profileTable(key)
+    ]));
+  }
+
+  function scoreTable(key) {
+    var head1 = h('tr', null, [
+      h('th', {class: 'score', rowspan: '2', scope: 'col', text: 'Score'}),
+      h('th', {class: 'group', colspan: '3', scope: 'colgroup', text: 'AUROC'}),
+      h('th', {class: 'group', colspan: '3', scope: 'colgroup', text: 'J'}),
+      h('th', {class: 'group', colspan: '2', scope: 'colgroup', text: 'Verdict'}),
+      h('th', {class: 'group', colspan: '2', scope: 'colgroup', text: 'AP'}),
+      h('th', {class: 'group', colspan: '2', scope: 'colgroup', text: 'FPR@95'})
+    ]);
+    var head2 = h('tr', null, ['center', 'boundary', 'Δ [95% CI]', 'center', 'boundary', 'Δ [95% CI]',
+                               'this set', 'Test & Cetran', 'center', 'boundary', 'center', 'boundary']
+      .map(function (text) { return h('th', {scope: 'col', text: text}); }));
+    var body = h('tbody');
+    M.tables[key].forEach(function (row) {
+      var c = row.metrics.center, b = row.metrics.boundary;
+      var dA = interval(row.bootstrap, 'dauroc', 2), dJ = interval(row.bootstrap, 'dj', 3);
+      var title = M.sets[key].label + ' · ' + row.score;
+      body.appendChild(h('tr', {class: row.score === LAST_REFERENCE ? 'ref-last' : null}, [
+        h('td', {class: 'score'}, [
+          h('button', {class: 'link', type: 'button', text: row.score, 'aria-label': 'Densities of ' + row.score,
+                       onclick: function (event) { openLightbox({type: 'img', src: row.plot, title: title}, event.currentTarget); }}),
+          h('span', {class: 'side', text: sideA(row)})
+        ]),
+        h('td', {text: fixed(c.auroc, 2)}), h('td', {text: fixed(b.auroc, 2)}),
+        h('td', {class: 'ci' + (dA.excludes ? ' strong' : ''), text: dA.text}),
+        h('td', {text: fixed(c.j, 3)}), h('td', {text: fixed(b.j, 3)}),
+        h('td', {class: 'ci' + (dJ.excludes ? ' strong' : ''), text: dJ.text}),
+        h('td', null, [pill(row.bootstrap.set_verdict)]), h('td', null, [pill(row.verdict)]),
+        h('td', {class: 'dim', text: fixed(c.ap, 2)}), h('td', {class: 'dim', text: fixed(b.ap, 2)}),
+        h('td', {class: 'dim', text: fixed(c.fpr95, 2)}), h('td', {class: 'dim', text: fixed(b.fpr95, 2)})
+      ]));
+    });
+    return h('div', {class: 'table-wrap'}, [h('table', {class: 'data'}, [h('thead', null, [head1, head2]), body])]);
+  }
+
+  function profileTable(key) {
+    var cut = M.bands.indexOf('0.5-1');
+    var head = h('tr', null, [h('th', {class: 'score', scope: 'col', text: 'Score'})].concat(
+      M.bands.map(function (band, index) {
+        return h('th', {scope: 'col', class: index === cut ? 'cut' : null, text: band + ' m'});
+      })));
+    var body = h('tbody');
+    M.tables[key].forEach(function (row) {
+      body.appendChild(h('tr', {class: row.score === LAST_REFERENCE ? 'ref-last' : null}, [
+        h('td', {class: 'score'}, [h('span', {class: 'mono', text: row.score})])
+      ].concat(M.profile[key][row.score].map(function (value, band) {
+        return h('td', {class: band === cut ? 'cut' : null, text: fixed(value, 2)});
+      }))));
+    });
+    return h('div', {class: 'table-wrap'}, [h('table', {class: 'data'}, [h('thead', null, [head]), body])]);
+  }
+
+  // ------------------------------------------------------------------ samples
+  function setupSamples() {
+    if (!M.frames.length) {
+      $('samples-intro').textContent = 'This run has no sample frames.';
+      $('controls').hidden = true;
+      $('about-view').hidden = true;
+      return;
+    }
+    $('samples-intro').textContent = 'The ' + M.frames.length + ' frames were picked from the labels alone, before any score was looked at: in each sequence the frame with the most OOD points and the frame at the median OOD count, plus the frames of the 2026-10-23 preview. Click a view to enlarge it.';
+    var framePick = $('frame-pick'), viewPick = $('view-pick');
+    M.frames.forEach(function (frame, index) {
+      framePick.appendChild(h('option', {value: String(index), text: pad(frame.rank, 2) + ' · ' + M.sets[frame.set].label +
+        ' · ' + frame.sequence + ' · ' + frame.frame_id + ' · ' + PICKS[frame.pick]}));
+    });
+    M.prediction_views.forEach(function (key) {
+      viewPick.appendChild(h('option', {value: key, text: VIEW[key].label}));
+    });
+    framePick.addEventListener('change', function () { state.frame = Number(framePick.value); showFrame(); });
+    viewPick.addEventListener('change', function () { setView(viewPick.value); });
+    $('frame-prev').addEventListener('click', function () { stepFrame(-1); });
+    $('frame-next').addEventListener('click', function () { stepFrame(1); });
+    $('view-prev').addEventListener('click', function () { stepView(-1); });
+    $('view-next').addEventListener('click', function () { stepView(1); });
+    ['gt', 'region'].forEach(function (mode) {
+      $('left-' + mode).addEventListener('click', function () { setLeft(mode); });
+    });
+    var pairs = $('pairs');
+    PANELS.forEach(function (panel) {
+      var left = h('canvas', {width: panel.width, height: panel.key === '3d' ? Math.round(panel.width * 0.63) : panel.width});
+      var right = h('canvas', {width: left.width, height: left.height});
+      var leftCaption = h('span'), rightCaption = h('span');
+      canvases[panel.key] = {left: left, right: right, leftCaption: leftCaption, rightCaption: rightCaption};
+      pairs.appendChild(h('figure', {class: 'pair'}, [
+        h('figcaption', null, [h('h3', {text: panel.title}), h('p', {text: panel.about})]),
+        h('div', {class: 'two'}, [
+          h('button', {class: 'shot', type: 'button', onclick: function (event) {
+            openLightbox({type: 'canvas', panel: panel.key, mode: state.left}, event.currentTarget); }},
+            [left, leftCaption]),
+          h('button', {class: 'shot', type: 'button', onclick: function (event) {
+            openLightbox({type: 'canvas', panel: panel.key, mode: 'pred'}, event.currentTarget); }},
+            [right, rightCaption])
+        ])
+      ]));
+    });
+    showFrame();
+  }
+
+  function stepFrame(step) {
+    var n = M.frames.length;
+    if (!n) return;
+    state.frame = (state.frame + step + n) % n;
+    showFrame();
+  }
+  function stepView(step) {
+    var n = M.prediction_views.length, at = M.prediction_views.indexOf(state.view);
+    setView(M.prediction_views[(at + step + n) % n]);
+  }
+  function setView(key) {
+    state.view = key;
+    $('view-pick').value = key;
+    renderViewText();
+    renderSide('right');
+    refreshLightbox();
+  }
+  function setLeft(mode) {
+    state.left = mode;
+    ['gt', 'region'].forEach(function (other) {
+      $('left-' + other).setAttribute('aria-pressed', String(other === mode));
+    });
+    renderCaptions();
+    renderSide('left');
+    refreshLightbox();
+  }
+
+  function frameName(frame) {
+    return 'Frame ' + pad(frame.rank, 2) + ' · ' + M.sets[frame.set].label + ' · ' + frame.frame_id;
+  }
+
+  function showFrame() {
+    var frame = M.frames[state.frame], token = ++loadToken;
+    $('frame-pick').value = String(state.frame);
+    renderFrameText();
+    $('frame-status').textContent = 'Loading ' + frame.file + '…';
+    $('pairs').setAttribute('aria-busy', 'true');
+    loadFrame(frame).then(function (f) {
+      if (token !== loadToken) return;    // another frame was asked for meanwhile
+      current = {index: state.frame, f: f, geo: frameGeometry(f, frame.window, M.half_extent)};
+      $('frame-error').hidden = true;
+      $('pairs').hidden = false;
+      renderSide('left');
+      renderSide('right');
+      $('pairs').removeAttribute('aria-busy');
+      $('frame-status').textContent = '';
+      refreshLightbox();
+    }).catch(function (error) {
+      if (token !== loadToken) return;
+      showFrameError(frame, error);
+    });
+  }
+
+  function loadFrame(frame) {
+    if (!cache[frame.rank]) {
+      var loading = fetch(frame.file, {cache: 'no-cache'}).then(function (response) {
+        if (!response.ok) throw new Error('fetching ' + frame.file + ' gave HTTP ' + response.status + ' ' + response.statusText);
+        return response.arrayBuffer();
+      }).then(function (buffer) {
+        var f = window.CBDecode.decodeFrame(buffer);
+        if (f.nViews !== M.prediction_views.length) {
+          throw new Error(frame.file + ' holds ' + f.nViews + ' prediction views, but manifest.json lists ' + M.prediction_views.length);
+        }
+        if (f.n !== frame.n_points) {
+          throw new Error(frame.file + ' holds ' + f.n + ' points, but manifest.json says ' + frame.n_points);
+        }
+        return f;
+      });
+      loading.catch(function () { delete cache[frame.rank]; });   // a failed frame is fetched again next time
+      cache[frame.rank] = loading;
+    }
+    return cache[frame.rank];
+  }
+
+  function showFrameError(frame, error) {
+    current = null;
+    $('pairs').hidden = true;
+    $('pairs').removeAttribute('aria-busy');
+    $('frame-status').textContent = '';
+    var box = clear($('frame-error'));
+    box.appendChild(h('p', {class: 'error-title', text: frameName(frame) + ' could not be drawn.'}));
+    box.appendChild(h('p', {text: String(error && error.message ? error.message : error)}));
+    box.appendChild(h('p', {class: 'muted', text: 'The page reads ' + frame.file + ' from its own folder. If the file is missing or damaged, rebuild the site with build_center_boundary_site.py and publish all of its files.'}));
+    box.appendChild(h('button', {class: 'btn', type: 'button', text: 'Try again', onclick: showFrame}));
+    box.hidden = false;
+    if (lb.open && lb.source.type === 'canvas') closeLightbox();
+  }
+
+  function renderFrameText() {
+    var frame = M.frames[state.frame], counts = frame.counts[M.prediction_views[0]];
+    var nId = counts.tn + counts.fp, nOod = counts.tp + counts.fn, w = frame.window;
+    $('frame-eyebrow').textContent = M.sets[frame.set].label + ' · ' + frame.sequence + ' · frame ' +
+      frame.frame_id + ' · ' + PICKS[frame.pick];
+    $('frame-title').textContent = 'Frame ' + pad(frame.rank, 2) + ' of ' + M.frames.length;
+    var stats = clear($('frame-stats'));
+    [['Points', count(frame.n_points_all)], ['ID points', count(nId)], ['OOD points', count(nOod)],
+     ['Ignored', count(frame.n_points_all - nId - nOod)],
+     ['Drawn', count(frame.n_points) + ' (' + percent(frame.n_points / frame.n_points_all) + ')'],
+     ['Close-up window', metres(2 * w.h) + ' × ' + metres(2 * w.h) + ' m'],
+     ['Window centre', '(' + metres(w.cx) + ', ' + metres(w.cy) + ') m, ' + metres(Math.sqrt(w.cx * w.cx + w.cy * w.cy)) + ' m away']
+    ].forEach(function (item) { stats.appendChild(stat(item[0], item[1])); });
+    renderViewText();
+  }
+
+  // The facts of the chosen colouring on this frame, the captions, and the panel about the colouring.
+  function renderViewText() {
+    var frame = M.frames[state.frame], view = VIEW[state.view], set = frame.set, label = M.sets[set].label;
+    var counts = frame.counts[view.key], score = view.kind === 'g' ? 'g' : 'u';
+    var facts = clear($('view-facts'));
+    facts.appendChild(h('span', null, [h('strong', {class: 'mono', text: view.key}), ' ' + sideA(view)]));
+    facts.appendChild(h('span', {class: 'muted', text: 'OOD when ' + score + ' ≥ τ95 = ' + threshold(view.tau95[set]) + ' (' + label + ')'}));
+    [['tp', 'TP', '--pt-ood'], ['fp', 'FP', '--pt-fp'], ['tn', 'TN', '--pt-id'], ['fn', 'FN', '--pt-fn']].forEach(function (item) {
+      facts.appendChild(h('span', {class: 'count'}, [h('span', {class: 'sw', style: '--c: var(' + item[2] + ')'}),
+                                                       item[1] + ' ' + count(counts[item[0]])]));
+    });
+    facts.appendChild(h('span', {class: 'muted small', text: 'in the whole frame'}));
+    renderCaptions();
+    renderAboutView(view, set);
+  }
+
+  function renderCaptions() {
+    var view = VIEW[state.view];
+    PANELS.forEach(function (panel) {
+      var pair = canvases[panel.key];
+      if (!pair) return;
+      pair.leftCaption.textContent = CLASS_MODES[state.left];
+      pair.rightCaption.textContent = pad(view.index, 3) + ' ' + view.key + ' at τ95';
+      pair.left.parentNode.setAttribute('aria-label', 'Enlarge: ' + panel.title + ', ' + CLASS_MODES[state.left]);
+      pair.right.parentNode.setAttribute('aria-label', 'Enlarge: ' + panel.title + ', ' + view.key + ' at τ95');
+    });
+  }
+
+  function threshold(x) { return isNum(x) ? x.toPrecision(4) : 'n/a'; }
+
+  function renderAboutView(view, set) {
+    var box = clear($('about-view')), label = M.sets[set].label, boot = view.bootstrap[set];
+    var dA = interval(boot, 'dauroc', 2), dJ = interval(boot, 'dj', 3);
+    box.appendChild(h('div', {class: 'prose'}, [
+      h('p', {class: 'eyebrow', text: 'The colouring on ' + label + ', the set of this frame'}),
+      h('h3', {text: view.label})
+    ]));
+    var rows = ['all', 'center', 'boundary'].map(function (subset) {
+      var m = view.metrics[set][subset];
+      return h('tr', null, [h('td', {class: 'score', text: subset}), h('td', {text: fixed(m.auroc, 2)}),
+                            h('td', {text: fixed(m.ap, 2)}), h('td', {text: fixed(m.fpr95, 2)}),
+                            h('td', {text: fixed(m.j, 3)})]);
+    });
+    box.appendChild(h('div', {class: 'table-wrap mini'}, [h('table', {class: 'data'}, [
+      h('thead', null, [h('tr', null, ['Points', 'AUROC', 'AP', 'FPR@95', 'J'].map(function (text, index) {
+        return h('th', {scope: 'col', class: index === 0 ? 'score' : null, text: text});
+      }))]),
+      h('tbody', null, rows)
+    ])]));
+    box.appendChild(h('div', {class: 'refs'}, [
+      h('span', null, ['ΔAUROC ', h('span', {class: 'mono' + (dA.excludes ? ' strong' : ''), text: dA.text}), ' pp']),
+      h('span', null, ['ΔJ ', h('span', {class: 'mono' + (dJ.excludes ? ' strong' : ''), text: dJ.text}), ' nats']),
+      h('span', null, ['on ' + label + ' ', pill(boot.set_verdict)]),
+      h('span', null, ['Test & Cetran ', pill(view.verdict)])
+    ]));
+    box.appendChild(h('figure', {class: 'fig'}, [
+      h('button', {class: 'figure-shot', type: 'button', 'aria-label': 'Enlarge the densities of ' + view.key,
+                   onclick: function (event) { openLightbox({type: 'split'}, event.currentTarget); }},
+        [h('img', {src: view.plot[set], alt: label + ' · ' + view.key + ': ID and OOD densities, center and boundary', loading: 'lazy'})]),
+      h('figcaption', {text: 'The ID (blue) and OOD (red) densities of the score on ' + label + ', center points left and boundary points right. Click to enlarge; N and P step the colouring there too.'})
+    ]));
+  }
+
+  // ----------------------------------------------------------------- drawing
+  function renderSide(side) {
+    if (!current) return;
+    var mode = side === 'left' ? state.left : 'pred';
+    var row = mode === 'pred' ? outcomeRow(M, state.view) : -1;
+    var codes = colourCodes(current.f, COLOURS, mode, row);
+    PANELS.forEach(function (panel) {
+      draw(canvases[panel.key][side], current.geo[panel.key], codes, panel.key);
+    });
+  }
+
+  function draw(canvas, geo, codes, key) {
+    if (canvas.width !== geo.width || canvas.height !== geo.height) {
+      canvas.width = geo.width;
+      canvas.height = geo.height;
+    }
+    var ctx = canvas.getContext('2d'), image = ctx.createImageData(geo.width, geo.height);
+    paint(new Uint32Array(image.data.buffer), geo, codes, COLOURS.palette);
+    ctx.putImageData(image, 0, 0);
+    if (key === 'whole') overlayWhole(ctx, geo, current.geo.window);
+    else if (key === 'top') overlayTop(ctx, geo);
+    else if (geo.empty) note(ctx, geo, 'Too few points in the close-up window to draw it.');
+  }
+
+  function note(ctx, geo, text) {
+    ctx.save();
+    ctx.fillStyle = INK;
+    ctx.font = '500 ' + Math.round(geo.width / 40) + 'px "IBM Plex Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(text, geo.width / 2, geo.height / 2);
+    ctx.restore();
+  }
+
+  function scaleBar(ctx, geo, length, text) {
+    var unit = geo.width / 1000, x = Math.round(30 * unit), y = Math.round(geo.height - 34 * unit);
+    var thick = Math.max(3, Math.round(4 * unit)), size = Math.round(19 * unit);
+    ctx.save();
+    ctx.font = '600 ' + size + 'px "IBM Plex Sans", system-ui, sans-serif';
+    var wide = Math.max(length, ctx.measureText(text).width);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.fillRect(x - 8 * unit, y - size - 14 * unit, wide + 16 * unit, size + thick + 22 * unit);
+    ctx.fillStyle = INK;
+    ctx.fillRect(x, y, length, thick);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(text, x, y - 5 * unit);
+    ctx.restore();
+  }
+
+  function overlayWhole(ctx, geo, win) {
+    var scale = geo.width / (geo.x1 - geo.x0);   // pixels per centimetre
+    var left = (win.x0 - geo.x0) * scale, right = (win.x1 - geo.x0) * scale;
+    var top = (geo.y1 - win.y1) * scale, bottom = (geo.y1 - win.y0) * scale;
+    ctx.save();
+    ctx.setLineDash([14, 9]);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = INK;
+    ctx.strokeRect(left, top, right - left, bottom - top);
+    ctx.restore();
+    scaleBar(ctx, geo, 1000 * scale, '10 m');
+  }
+
+  function overlayTop(ctx, geo) {
+    var scale = geo.width / (geo.x1 - geo.x0), x = -geo.x0 * scale, y = geo.y1 * scale;
+    if (x >= 0 && x <= geo.width && y >= 0 && y <= geo.height) {     // the sensor, when it lies in the window
+      var a = Math.round(geo.width / 55);
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x, y - a);
+      ctx.lineTo(x - 0.8 * a, y + 0.6 * a);
+      ctx.lineTo(x + 0.8 * a, y + 0.6 * a);
+      ctx.closePath();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = HALO;
+      ctx.stroke();
+      ctx.fillStyle = INK;
+      ctx.fill();
+      ctx.restore();
+    }
+    scaleBar(ctx, geo, 200 * scale, '2 m');
+  }
+
+  // ----------------------------------------------------------------- lightbox
+  // source: {type: 'canvas', panel, mode: 'gt' | 'region' | 'pred'}, {type: 'split'} (the figure of the
+  // chosen colouring on the frame's set, which follows N, P, [ and ]) or {type: 'img', src, title}.
+  var lb = {open: false, source: null, opener: null};
+
+  function openLightbox(source, opener) {
+    lb.open = true;
+    lb.source = source;
+    lb.opener = opener;
+    $('lightbox').classList.remove('lb-actual');
+    $('lb-size').setAttribute('aria-pressed', 'false');
+    $('lightbox').hidden = false;
+    refreshLightbox();
+    $('lb-close').focus();
+  }
+
+  function closeLightbox() {
+    lb.open = false;
+    $('lightbox').hidden = true;
+    $('lb-img').removeAttribute('src');
+    if (lb.opener && document.contains(lb.opener)) lb.opener.focus();
+  }
+
+  function refreshLightbox() {
+    if (!lb.open) return;
+    var source = lb.source, img = $('lb-img'), canvas = $('lb-canvas'), title, hint;
+    var frame = M.frames.length ? M.frames[state.frame] : null;
+    $('lb-modes').hidden = source.type !== 'canvas';
+    if (source.type === 'canvas') {
+      if (source.mode !== 'pred' && source.mode !== state.left) {
+        setLeft(source.mode);    // draws the left side in that mode, then comes back here
+        return;
+      }
+      var panel = PANEL[source.panel];
+      var from = canvases[source.panel][source.mode === 'pred' ? 'right' : 'left'];
+      canvas.width = from.width;
+      canvas.height = from.height;
+      canvas.getContext('2d').drawImage(from, 0, 0);
+      canvas.hidden = false;
+      img.hidden = true;
+      title = frameName(frame) + ' · ' + panel.title + ' · ' +
+        (source.mode === 'pred' ? VIEW[state.view].label : CLASS_MODES[source.mode]);
+      canvas.setAttribute('aria-label', title);
+      Array.prototype.forEach.call($('lb-modes').querySelectorAll('[data-mode]'), function (button) {
+        button.setAttribute('aria-pressed', String(button.getAttribute('data-mode') === source.mode));
+      });
+      hint = 'N / P step the prediction colouring · [ / ] step the frame · click the view for its actual size · Esc closes';
+    } else {
+      var view = VIEW[state.view], src = source.src;
+      title = source.title;
+      if (source.type === 'split') {
+        src = view.plot[frame.set];
+        title = M.sets[frame.set].label + ' · ' + view.label;
+        hint = 'N / P step the colouring · [ / ] step the frame · click the figure for its actual size · Esc closes';
+      } else {
+        hint = 'Click the figure for its actual size · Esc closes';
+      }
+      if (img.getAttribute('src') !== src) img.src = src;
+      img.alt = title;
+      img.hidden = false;
+      canvas.hidden = true;
+    }
+    $('lb-title').textContent = title;
+    $('lb-hint').textContent = hint;
+  }
+
+  function toggleActualSize() {
+    var on = !$('lightbox').classList.contains('lb-actual');
+    $('lightbox').classList.toggle('lb-actual', on);
+    $('lb-size').setAttribute('aria-pressed', String(on));
+  }
+
+  $('lb-close').addEventListener('click', closeLightbox);
+  $('lb-size').addEventListener('click', toggleActualSize);
+  $('lb-img').addEventListener('click', toggleActualSize);
+  $('lb-canvas').addEventListener('click', toggleActualSize);
+  $('lb-stage').addEventListener('click', function (event) {
+    if (event.target === event.currentTarget) closeLightbox();
+  });
+  Array.prototype.forEach.call($('lb-modes').querySelectorAll('[data-mode]'), function (button) {
+    button.addEventListener('click', function () {
+      lb.source.mode = button.getAttribute('data-mode');
+      refreshLightbox();
+    });
+  });
+
+  // ---------------------------------------------------------------------- keys
+  // N / P step the colouring and ] / [ the frame, as in the PLY viewer; Esc closes the lightbox. Keys typed
+  // into a form control, or with a modifier, are left alone.
+  document.addEventListener('keydown', function (event) {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    var target = event.target, tag = target && target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (target && target.isContentEditable)) return;
+    var key = event.key;
+    if (key === 'Escape') {
+      if (lb.open) { closeLightbox(); event.preventDefault(); }
+      return;
+    }
+    if (!M || !M.frames.length || (lb.open && lb.source.type === 'img')) return;
+    if (key === 'n' || key === 'N' || key === 'p' || key === 'P') {
+      if (lb.open && lb.source.type === 'canvas') lb.source.mode = 'pred';
+      stepView(key === 'n' || key === 'N' ? 1 : -1);
+    } else if (key === ']' || key === '[') {
+      stepFrame(key === ']' ? 1 : -1);
+    } else {
+      return;
+    }
+    event.preventDefault();
+  });
+
+  fetch('manifest.json', {cache: 'no-cache'}).then(function (response) {
+    if (!response.ok) throw new Error('fetching manifest.json gave HTTP ' + response.status + ' ' + response.statusText);
+    return response.json();
+  }).then(start).catch(fatal);
+}());
+</script>
