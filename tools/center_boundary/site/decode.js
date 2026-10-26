@@ -1,9 +1,9 @@
 /* Decoder of the frame files of the center/boundary website.
  *
  * A frame file packs the points of one sample frame. build_center_boundary_site.py
- * writes it (encode_frame) and has the Python mirror of this decoder (decode_frame):
- * the two must read every bit alike, or the page would show the errors of another
- * view and nothing would look broken. The file is little-endian:
+ * writes its bytes (encode_frame) and has the Python mirror of this decoder
+ * (decode_frame): the two must read every bit alike, or the page would show the
+ * errors of another view and nothing would look broken. The bytes are little-endian:
  *
  *   offset 0          'CBF1'
  *   offset 4          uint32 n, the number of points
@@ -18,6 +18,19 @@
  * view: view v of point i is in byte i * ceil(V / 4) + (v >> 2), at bits
  * 2 * (v & 3) and 2 * (v & 3) + 1, as TN 0, TP 1, FP 2 or FN 3. An ignored point
  * reads 0 in every view; its class says that it is ignored.
+ *
+ * On the site the file, frames/NN.txt, holds these bytes as base64 text: the
+ * artifact host that serves the site refuses a binary file, and serves .txt.
+ * The text is the standard base64 of RFC 4648 (A-Z a-z 0-9 + /), padded with = to
+ * a multiple of 4 characters, on one line, as Python's base64.b64encode writes
+ * it. The page reads a frame as decodeFrame(bytesFromBase64(text)).
+ *
+ * bytesFromBase64(text) returns a new ArrayBuffer that holds exactly the decoded
+ * bytes. White space around the text is ignored. It throws a CBDecode error for a
+ * text that is not such base64, and does not decode it leniently: a lenient
+ * decoder (Buffer.from(text, 'base64') reads the URL-safe alphabet and skips what it
+ * does not know) would turn a damaged file into wrong points or none. It decodes
+ * with atob where there is one (every browser), else with Buffer (node).
  *
  * decodeFrame(arrayBuffer) returns {n, nViews, x, y, z, cls, outcome(v, i)}:
  * x, y and z are Int16Array views and cls is a Uint8Array view of the buffer
@@ -94,7 +107,61 @@
     return {n: n, nViews: nViews, x: x, y: y, z: z, cls: cls, outcome: outcome};
   }
 
-  var api = {decodeFrame: decodeFrame};
+  // A character that is not one of the 64 of base64. The padding = is not one of them: the = that end the text are
+  // counted and cut off before this is tried, so an = anywhere else is found.
+  var NOT_BASE64 = /[^A-Za-z0-9+\/]/;
+
+  // ASCII white space, as HTML has it: tab, line feed, form feed, carriage return and space.
+  function isSpace(code) {
+    return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+  }
+
+  function notBase64(text, why) {
+    return new Error('CBDecode: not base64 text, ' + why + '; the text starts with ' +
+                     JSON.stringify(text.slice(0, 24)));
+  }
+
+  function bytesFromBase64(text) {
+    if (typeof text !== 'string') {
+      throw new TypeError('CBDecode: bytesFromBase64 wants a string, got ' + typeof text);
+    }
+    // The text must be what Python's base64.b64encode writes, apart from white space around it. atob and Buffer
+    // each accept more than that (Buffer reads the URL-safe alphabet and skips every other character, atob takes a
+    // text without its padding), so the text is checked here first, and both give the same bytes or none.
+    var start = 0, end = text.length;
+    while (start < end && isSpace(text.charCodeAt(start))) start++;
+    while (end > start && isSpace(text.charCodeAt(end - 1))) end--;
+    var body = text.substring(start, end);
+    var pad = 0;
+    while (pad < 3 && body.charAt(body.length - 1 - pad) === '=') pad++;
+    if (pad > 2) throw notBase64(text, 'it ends in more than two =');
+    // the alphabet first: for an error page or a binary, the first character that is not base64 says it best
+    var wrong = body.substring(0, body.length - pad).search(NOT_BASE64);
+    if (wrong >= 0) {
+      throw notBase64(text, JSON.stringify(body.charAt(wrong)) + ' at character ' + (start + wrong) +
+                            ' is not in the alphabet');
+    }
+    if (body.length % 4 !== 0) {
+      throw notBase64(text, body.length + ' characters are not a whole number of groups of 4');
+    }
+
+    var bytes, i;
+    if (typeof atob === 'function') {                       // a browser
+      var binary = atob(body), length = binary.length;
+      bytes = new Uint8Array(length);
+      for (i = 0; i < length; i++) bytes[i] = binary.charCodeAt(i);
+    } else if (typeof Buffer === 'function' && typeof Buffer.from === 'function') {    // node
+      var buffer = Buffer.from(body, 'base64');
+      // copied: a small Buffer is a slice of a pool shared by others, and its .buffer would be the whole pool
+      bytes = new Uint8Array(buffer.length);
+      bytes.set(buffer);
+    } else {
+      throw new Error('CBDecode: this platform has neither atob nor Buffer, so base64 cannot be decoded');
+    }
+    return bytes.buffer;
+  }
+
+  var api = {decodeFrame: decodeFrame, bytesFromBase64: bytesFromBase64};
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   } else {

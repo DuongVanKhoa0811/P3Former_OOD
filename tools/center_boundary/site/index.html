@@ -415,7 +415,7 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
   </section>
 
   <footer id="footer">
-    <p>The views are drawn in the browser from <code>frames/NN.bin</code>: every point within ±45 m of the sensor and every point of the close-up window, in centimetres, with one class byte and two bits per prediction view. The cameras follow the 2026-10-23 preview: orthographic, on white.</p>
+    <p>The views are drawn in the browser from <code>frames/NN.txt</code> (base64 of the frame's bytes): every point within ±45 m of the sensor and every point of the close-up window, in centimetres, with one class byte and two bits per prediction view. The cameras follow the 2026-10-23 preview: orthographic, on white.</p>
     <p id="built"></p>
   </footer>
 </div>
@@ -441,8 +441,8 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
 <script src="decode.js"></script>
 <script>
 /* The page of the center/boundary website. It reads manifest.json, then draws each sample frame from
- * frames/NN.bin, decoded by decode.js (window.CBDecode). The drawing functions are pure and need no DOM, so
- * that they can be run under node: there the script exports them and stops.
+ * frames/NN.txt (the base64 text of the frame's bytes), decoded by decode.js (window.CBDecode). The drawing
+ * functions are pure and need no DOM, so that they can be run under node: there the script exports them and stops.
  */
 (function () {
   'use strict';
@@ -1042,9 +1042,9 @@ footer { font-size: 13px; color: var(--muted); max-width: 90ch; border-top: 1px 
     if (!cache[frame.rank]) {
       var loading = fetch(frame.file, {cache: 'no-cache'}).then(function (response) {
         if (!response.ok) throw new Error('fetching ' + frame.file + ' gave HTTP ' + response.status + ' ' + response.statusText);
-        return response.arrayBuffer();
-      }).then(function (buffer) {
-        var f = window.CBDecode.decodeFrame(buffer);
+        return response.text();    // base64 text: the artifact host serves text, not binaries
+      }).then(function (text) {
+        var f = window.CBDecode.decodeFrame(window.CBDecode.bytesFromBase64(text));
         if (f.nViews !== M.prediction_views.length) {
           throw new Error(frame.file + ' holds ' + f.nViews + ' prediction views, but manifest.json lists ' + M.prediction_views.length);
         }

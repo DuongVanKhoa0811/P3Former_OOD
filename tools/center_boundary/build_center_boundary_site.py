@@ -2,13 +2,15 @@
 
 The page of the website, ``site/index.html`` next to this module, shows the
 results of the analysis and draws every sample frame itself, on canvases, from
-one small binary per frame. This module builds the folder that the page reads:
+one small file per frame: the base64 text of a compact binary (see "The frame
+files"). This module builds the folder that the page reads:
 
 * ``build_site(cb_dir)`` writes ``<cb_dir>/site/`` from the outputs of
   ``center_boundary.py`` (Part A) and ``plot_center_boundary.py`` (Part B);
 * ``build_manifest(cb_dir)`` returns what goes into ``manifest.json``;
 * ``prepare_frame``, ``encode_frame`` and ``decode_frame`` turn a sample's
-  sidecar into its frame file and read the file back.
+  sidecar into the bytes of its frame and read the bytes back;
+  ``read_frame_file`` reads a frame file of the site.
 
 Run it from the repo root, after the analysis and the figures:
 
@@ -22,8 +24,8 @@ The site folder
 ``build_site`` writes, in this order, and ``manifest.json`` last, so that a
 site whose build stopped half way has no manifest and the page says so:
 
-* ``frames/<rank:02d>.bin``: one frame file per sample frame of ``meta.json``,
-  in rank order (the layout is below);
+* ``frames/<rank:02d>.txt``: one frame file per sample frame of ``meta.json``,
+  in rank order: the base64 text of the frame's bytes (see "The frame files");
 * ``plots/<set>/*.png``: the PNGs of Part B for Test, Cetran and Test +
   Cetran, one per score (``<NN>_<score>.png``) plus ``summary.png`` and
   ``profile.png``. The PDFs stay behind;
@@ -99,6 +101,17 @@ points. Paths are relative to the site folder.
 The frame files
 ---------------
 
+A frame file is text, not a binary: the standard base64 (the alphabet of RFC
+4648, ``=`` padding, no line break, ASCII only) of the bytes that
+``encode_frame`` returns and ``decode_frame`` reads, laid out below. The
+artifact host that publishes the site serves only some types of file (pages,
+styles, scripts, data such as ``.json`` and ``.txt``, images, fonts, media and
+PDF) and refuses a binary file (``application/octet-stream``). Base64 is a
+wrapper around the bytes: it changes neither the layout nor the two decoders,
+and it costs a third more bytes. The page fetches the text, turns it back into
+bytes with ``bytesFromBase64`` of ``site/decode.js`` and decodes them with
+``decodeFrame``; ``read_frame_file`` does the same in Python.
+
 ``prepare_frame`` keeps the points of the whole-frame view, |x| <= 45 m and
 |y| <= 45 m (``HALF_EXTENT``), and every point of the sidecar's close-up window
 ``(cx, cy, h)``, |x - cx| <= h and |y - cy| <= h, even beyond 45 m: a window
@@ -117,7 +130,7 @@ A coordinate that int16 centimetres cannot hold (beyond about 327 m) raises
 ``ValueError``, never a wrapped value. So does a sidecar whose arrays do not
 fit together, or hold a code that the format does not know.
 
-The file is little-endian and has this layout:
+The bytes are little-endian and have this layout:
 
     offset 0          b'CBF1'
     offset 4          uint32 n, the number of points
@@ -136,9 +149,11 @@ reserved word other than 0, or a length that the header does not give.
 ``decode_frame`` mirrors the page's decoder, ``site/decode.js``: the two must
 read every bit alike, or the page would show the errors of another view and
 nothing would look broken. The test of this module runs ``decode.js`` under
-node on frames that ``encode_frame`` wrote.
+node on frames that ``encode_frame`` wrote, as bytes and as the base64 text of
+a frame file.
 """
 import argparse
+import base64
 import datetime
 import json
 import os
@@ -163,7 +178,7 @@ import export_center_boundary as EX  # noqa: E402
 import plot_center_boundary as PB  # noqa: E402
 
 # The whole-frame view shows the square of half-size HALF_EXTENT metres around
-# the sensor, and the frame binary keeps no point beyond it, except the points
+# the sensor, and the frame file keeps no point beyond it, except the points
 # of the close-up window.
 HALF_EXTENT = 45.0
 SITE_CLASS = {'ignored': 0, 'id_center': 1, 'id_boundary': 2,
@@ -302,7 +317,7 @@ def prepare_frame(sidecar: Mapping
     return _centimetres(xyz[kept]), cls, _OUT2_OF_OUTCOME[outcome[:, kept]]
 
 
-# ------------------------------------------------- encode_frame, decode_frame
+# ----------------------------- encode_frame, decode_frame, read_frame_file
 def _check_frame(xyz_cm: np.ndarray, cls: np.ndarray,
                  out2: np.ndarray) -> None:
     """Raise ``ValueError`` unless the three arrays make one frame."""
@@ -379,6 +394,38 @@ def decode_frame(buf: bytes) -> Dict[str, np.ndarray]:
     return dict(xyz_cm=np.ascontiguousarray(xyz.reshape(3, n).T,
                                             dtype=np.int16),
                 cls=cls.copy(), out2=np.ascontiguousarray(out2))
+
+
+# ASCII white space, which is ignored around the text of a frame file.
+_TEXT_SPACE = b' \t\n\r\f'
+
+
+def read_frame_file(path: str) -> Dict[str, np.ndarray]:
+    """The arrays of a frame file of the site: ``xyz_cm``, ``cls``, ``out2``.
+
+    The file holds the base64 text of a frame (see the module docstring); this
+    does in Python what the page does with it: it decodes the text, then the
+    bytes with ``decode_frame``. Like ``bytesFromBase64`` of ``site/decode.js``
+    it ignores white space around the text and takes nothing else but the
+    standard alphabet in whole groups of 4 characters, with at most two ``=``
+    at the end (``b64decode`` alone takes a stray ``=`` after a whole group).
+    A file that is not such text, or whose bytes are not a frame, raises
+    ``ValueError`` naming it.
+    """
+    with open(path, 'rb') as fh:
+        text = fh.read().strip(_TEXT_SPACE)
+    try:
+        buf = base64.b64decode(text, validate=True)
+        if len(text) % 4:  # a stray "=" after a whole group gets through
+            raise ValueError(f'{len(text)} characters are not whole groups '
+                             'of 4')
+    except ValueError as error:  # binascii.Error is one
+        raise ValueError(
+            f'the frame file {path} is not base64 text: {error}') from error
+    try:
+        return decode_frame(buf)
+    except ValueError as error:
+        raise ValueError(f'the frame file {path}: {error}') from error
 
 
 # ----------------------------------------------------------------- the site
@@ -560,12 +607,13 @@ def _frame(cb_dir: str, sample: Mapping, predictions: List[str],
            tau95: Mapping[str, float]) -> Tuple[Dict, bytes]:
     """The manifest record and the frame file of one sample of ``meta.json``.
 
-    ``predictions`` are the manifest's prediction views and ``tau95`` the
-    thresholds of ``meta.json`` on the sample's set, by score. The sidecar
-    must belong to the sample (rank, set and sample id), hold the outcomes of
-    ``predictions`` in that order, and have the thresholds and the window of
-    ``meta.json``; otherwise ``ValueError`` names it. So does any error of
-    ``prepare_frame``.
+    The file's content is the base64 text of the frame's bytes (the bytes that
+    ``encode_frame`` returns), as ASCII bytes. ``predictions`` are the
+    manifest's prediction views and ``tau95`` the thresholds of ``meta.json``
+    on the sample's set, by score. The sidecar must belong to the sample
+    (rank, set and sample id), hold the outcomes of ``predictions`` in that
+    order, and have the thresholds and the window of ``meta.json``; otherwise
+    ``ValueError`` names it. So does any error of ``prepare_frame``.
     """
     path = osp.join(cb_dir, sample['sidecar'])
     if not osp.isfile(path):
@@ -609,10 +657,10 @@ def _frame(cb_dir: str, sample: Mapping, predictions: List[str],
     record = dict(
         rank=rank, set=sample['set'], sequence=sample['sequence'],
         frame_id=sample['frame_id'], pick=sample['pick'],
-        file=f'{FRAMES_DIR}/{rank:02d}.bin', n_points=int(len(cls)),
+        file=f'{FRAMES_DIR}/{rank:02d}.txt', n_points=int(len(cls)),
         n_points_all=int(len(sidecar['label'])), window=window,
         counts=counts)
-    return record, encode_frame(xyz_cm, cls, out2)
+    return record, base64.b64encode(encode_frame(xyz_cm, cls, out2))
 
 
 def _figure_paths(manifest: Mapping) -> List[str]:
@@ -629,8 +677,10 @@ def _figure_paths(manifest: Mapping) -> List[str]:
 def _collect(cb_dir: str) -> Tuple[Dict, List[Tuple[str, bytes]]]:
     """The manifest and the frame files ``[(path, bytes)]`` of ``cb_dir``.
 
-    Everything is read and checked here, and nothing is written: the tables
-    (``PB.load_tables``), ``checks.md``, every figure and every sidecar.
+    The bytes of a frame file are its content: the ASCII base64 text of the
+    frame. Everything is read and checked here, and nothing is written: the
+    tables (``PB.load_tables``), ``checks.md``, every figure and every
+    sidecar.
     """
     tables = PB.load_tables(cb_dir)
     meta = tables['meta']
