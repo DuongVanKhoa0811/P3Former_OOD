@@ -543,3 +543,47 @@ Caveats: correlational only, over splits selected on the evaluation data; seed n
 reaches 0.12 at the class level and 0.03 at the split level.
 
 Full record (method, commands, Tables A–D, seed and k = 50 checks, figures, t-SNE): [docs/experiments/2026-09-30-ood-resemblance.md](docs/experiments/2026-09-30-ood-resemblance.md)
+
+## 2026-10-26 — Center or boundary: where do the robust splits separate ID from OOD?
+
+The user's hypothesis: an object's center is stable and its boundary noisier. Put as a
+question: are ID and OOD scores better separated at object centers than at object
+boundaries? `tools/center_boundary/` asks it of flat MSP, flat Energy and the Group MSP g =
+min(P_A, P_B) of the 33 robust two-group splits, on DSO Test (2,625 frames) and Cetran (980
+frames). It runs on the CPU, from the logit dumps and the PLY labels. A point is boundary
+when a point of another label (another class, OOD or ignored) lies within 0.5 m, and center
+otherwise. The verdict rule was fixed in the spec: a score supports the hypothesis when the
+95% block-bootstrap intervals of ΔAUROC and ΔJ (center minus boundary; J is the symmetric
+KL, in nats) both lie above 0 on Test and on Cetran. Every check passes: each dump lines up
+with its PLY, and the whole-set metrics match the sweep logs (105 rows: 94 PASS, 11 exempt,
+0 FAIL).
+
+```bash
+# full run on A: ~10 min with 16 workers; each step reads the outputs of the one before
+python tools/center_boundary/center_boundary.py --workers 16
+python tools/center_boundary/plot_center_boundary.py
+python tools/center_boundary/export_center_boundary.py ply
+python tools/center_boundary/build_center_boundary_site.py
+```
+
+| set | boundary share of ID / OOD points | flat MSP ΔAUROC | flat Energy ΔAUROC | 33 splits: ΔAUROC, median (range) | 33 splits: lowest ΔAUROC bound |
+| --- | --- | ---: | ---: | --- | ---: |
+| Test | 17.21% / 28.06% | +14.84 | +10.39 | +10.27 (+6.07 to +17.92) | +1.94 |
+| Cetran | 20.12% / 30.01% | +13.22 | +13.14 | +10.48 (+8.14 to +16.15) | +4.97 |
+
+ΔAUROC in percentage points. All 33 splits support the hypothesis, and so do both flat
+references; none contradicts it or is mixed. The separation grows with the distance to
+another label: AUROC rises most inside the boundary, from the 0–0.25 m band to the 0.25–0.5
+m band, keeps rising across the 0.5 m cut, and for the splits levels off past 1 m. The cut
+marks no jump. The flat references show the same gap, so the grouping does not create it.
+Test and Cetran agree on the direction and the median size; the ranking of the splits by
+ΔAUROC differs (Spearman 0.05 over the 33 splits). The comparison is descriptive: the
+regions hold different classes and ranges, a boundary point often shares a voxel (and so a
+score) with another label, anything on the ground gets a boundary strip, Cetran has only 20
+blocks, and the 33 splits were selected on these same sets.
+
+Website (private): https://claude.ai/artifact/MJnh72uxFnceydtoGv1Seb. PLY views of the 14
+sample frames: `work_dirs/p3former_2xb1_3x_dso_ood_dump/center_boundary/ply/` (5.17 GB; the
+viewer is on `origin/mac-visualization`).
+
+Full record (method, commands, checks, per-set tables, distance profile, samples, reading, deviations): [docs/experiments/2026-10-26-center-boundary.md](docs/experiments/2026-10-26-center-boundary.md)
