@@ -574,8 +574,9 @@ python tools/center_boundary/build_center_boundary_site.py
 ΔAUROC in percentage points. All 33 splits support the hypothesis, and so do both flat
 references; none contradicts it or is mixed. The separation grows with the distance to
 another label: AUROC rises most inside the boundary, from the 0–0.25 m band to the 0.25–0.5
-m band, keeps rising across the 0.5 m cut, and for the splits levels off past 1 m. The cut
-marks no jump. The flat references show the same gap, so the grouping does not create it.
+m band, and keeps rising across the 0.5 m cut. On Test most splits peak at 1–2 m and 21 of
+the 33 lose AUROC at ≥ 2 m; on Cetran they stay about level there. The cut marks no jump.
+The flat references show the same gap, so the grouping does not create it.
 Test and Cetran agree on the direction and the median size; the ranking of the splits by
 ΔAUROC differs (Spearman 0.05 over the 33 splits). The comparison is descriptive: the
 regions hold different classes and ranges, a boundary point often shares a voxel (and so a

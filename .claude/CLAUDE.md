@@ -57,10 +57,10 @@ Spec `docs/superpowers/specs/2026-10-23-center-boundary-design.md`, plan `docs/s
 | Tools | `tools/center_boundary/` (see `rules/offline-tools.md`), with 47 synthetic tests. Every task was reviewed, and the whole branch once before the full run. |
 | Full run | Done on A on 2026-10-26 at 4c11b08: 3,605 frames and 1,418,522,792 points in about 10 min with 16 CPU workers. The outputs are in `work_dirs/p3former_2xb1_3x_dso_ood_dump/center_boundary/` (on `/mnt/sandisk`). Every check passes, and the whole-set metrics match the sweep logs (105 rows: 94 PASS, 11 exempt, 0 FAIL). |
 | Verdict | All 33 splits support the hypothesis, and so do flat MSP and flat Energy. Every interval of ΔAUROC and ΔJ (center minus boundary, 1,000 block-bootstrap resamples) lies above 0 on Test, Cetran and Test + Cetran. The splits' ΔAUROC: median +10.27 on Test (+6.07 to +17.92) and +10.48 on Cetran (+8.14 to +16.15). Flat MSP +14.84 and +13.22; flat Energy +10.39 and +13.14. |
-| Distance profile | AUROC rises with the distance to another label, most inside the boundary, and for the splits levels off past 1 m. The 0.5 m cut marks no jump. |
+| Distance profile | AUROC rises with the distance to another label, most inside the boundary. On Test most splits peak at 1–2 m and 21 of the 33 lose AUROC at ≥ 2 m; on Cetran they stay about level there. The 0.5 m cut marks no jump. |
 | Boundary shares | 17.21% of the ID points and 28.06% of the OOD points on Test; 20.12% and 30.01% on Cetran. |
 | Samples | 14 frames picked from the labels. PLY views in `center_boundary/ply/` (504 files, 5.17 GB; the viewer is on `origin/mac-visualization`). Private website: https://claude.ai/artifact/MJnh72uxFnceydtoGv1Seb (128 files, frames as base64 text). |
-| Open | The comparison is descriptive, and the 33 splits were selected on these same sets. The voxel-sharing mechanism is untested. The robust splits are still not confirmed online on data they were not selected on. |
+| Open | The comparison is descriptive, and the 33 splits were selected on these same sets. The voxel-sharing mechanism is untested. The robust splits are still not confirmed online on data they were not selected on. The user's look at the published page, the spec's last check (every frame draws, the pickers and keys work, both themes read), is still pending; a headless-browser run of the local site passed all 14 frames, the keys, focus and dark mode. |
 
 ### Standing decisions
 
@@ -73,4 +73,4 @@ Spec `docs/superpowers/specs/2026-10-23-center-boundary-design.md`, plan `docs/s
 ### Open housekeeping
 
 - The docstrings in `p3former/utils/ood_scores.py` still cite the deleted `trash/Done/eval_ood_from_logits.py`. A verbatim port lives in `tests/test_ood_scores.py`.
-- Cleanup candidates on A: `work_dirs/less_use/p3former_{1xb2,4xb1}_3x_semantickitti/` (8.3 GB) and the intermediate checkpoints (epochs 5–35) of the two 2xb1 runs (12.4 GB).
+- Cleanup candidate on A: `work_dirs/less_use/p3former_{1xb2,4xb1}_3x_semantickitti/` (about 2.0 GB).

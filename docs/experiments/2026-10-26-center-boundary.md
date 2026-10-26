@@ -522,11 +522,11 @@ TP / FP / TN / FN counts per frame; `folders.csv` names the folders for the view
 504 files, 5.17 GB.
 
 The viewer, `view_class_frames.py`, is on `origin/mac-visualization` (commit 1185b73), not
-on this branch, and runs on the Mac. Copy `ply/` there and run this from that checkout (the
-command as `run.log` prints it):
+on this branch, and runs on the Mac. Copy `ply/` into that checkout and run this from there
+(`run.log` prints the same command with the full path on A):
 
 ```bash
-python3 view_class_frames.py 1 --frames-dir work_dirs/p3former_2xb1_3x_dso_ood_dump/center_boundary/ply --csv work_dirs/p3former_2xb1_3x_dso_ood_dump/center_boundary/ply/folders.csv
+python3 view_class_frames.py 1 --frames-dir ply --csv ply/folders.csv
 ```
 
 N / P step through the views of a frame and keep the camera; ] / [ move to the next or
@@ -549,6 +549,10 @@ most 64 MB: the page, `decode.js`, `manifest.json`, the 111 PNGs and frames 01�
 frames 06–13 (59.0 MB); frame 14 (6.0 MB). The live version holds all 128 files. Before
 publishing, the Python decoder and `decode.js` read all 14 frame files alike. Frame 01, read
 back from the host, has the same sha256 as the local file.
+
+Still open: the user's look at the published page, the spec's last check (every frame
+draws, the pickers and keys work, both themes read). A headless-browser run of the local
+site has passed: all 14 frames, the keys, focus and dark mode.
 
 ## Reading
 
@@ -589,8 +593,9 @@ back from the host, has the same sha256 as the local file.
   four steps.
 - **Test and Cetran agree on the direction and on the median size.** The ranking of the
   splits differs: a split's ΔAUROC on Test says little about its ΔAUROC on Cetran. The
-  Spearman correlation over the 33 splits is 0.05, and the per-split difference runs from
-  −7.34 to +7.42 pp. Cetran's ΔAUROC intervals are also wider (see Caveats).
+  Spearman correlation over the 33 splits is 0.05, and the per-split difference (Cetran
+  minus Test) runs from −7.34 to +7.42 pp. Cetran's ΔAUROC intervals are also wider (see
+  Caveats).
 - **OOD points lie near another label more often than ID points.** 28.06% of Test's OOD
   points are boundary, against 17.21% of its ID points; on Cetran, 30.01% against 20.12%.
   Every score's center AUROC is above its whole-set AUROC, on every set.
@@ -621,8 +626,9 @@ From the spec's "Risks and caveats":
   sparse, so most come out center. They stay in every result.
 - **Cetran has only 20 blocks** (8, 4 and 8 per sequence), against Test's 53. Its ΔAUROC
   intervals are wider: their median width is 8.07 pp against 6.70 pp on Test, and they are
-  wider for 28 of the 35 scores. With so few blocks per sequence, the bootstrap sees few
-  independent units, so these intervals are rough.
+  wider for 28 of the 35 scores. Its ΔJ intervals are not: the median width is 1.68 nats
+  against 1.79 on Test, and they are wider for only 14 of the 35 scores. With so few blocks
+  per sequence, the bootstrap sees few independent units, so these intervals are rough.
 - **Selection.** The 33 splits were selected on these same sets, by an improvement above 0
   on Cetran, Test and Test + Cetran. This analysis describes them; a claim beyond these sets
   needs other data. The 0.5 m rule, the bins, the blocks and the verdict rule were all fixed

@@ -112,10 +112,12 @@ anyone reads the results, so a FAIL is never left out of ``checks.md``:
           [--data-root DIR] [--out-dir DIR] [--workers N] [--limit N]
           [--resamples 1000] [--skip-accumulate]
 
-  ``--limit N`` runs the first N // 2 frames of each set (a smoke run), and
+  ``--limit N`` runs the first N // 2 frames of each set, and
   ``--skip-accumulate`` redoes everything after the pass over the dumps from
   the ``hist.npz`` of an earlier run. The output folder defaults to
-  ``<dump-root>/center_boundary``.
+  ``<dump-root>/center_boundary``, the folder of the full run. A smoke run is
+  therefore ``--limit 20 --out-dir <another folder>``: without ``--out-dir``
+  it replaces the full run's outputs.
 
 The tool runs many worker processes, so each keeps its math libraries to one
 thread. The settings below come before numpy is imported.
