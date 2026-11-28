@@ -149,6 +149,16 @@ class _LoadDSOPointsAndAnnotations(BaseTransform):
         data = read_dso_ply(results['lidar_path'])
         points, sem, packed = dso_points_and_masks(
             data, norm_intensity=self.norm_intensity)
+        import ipdb; ipdb.set_trace()  # DEBUG STOP 1/6, see trash/p3former_dso_walkthrough.md
+        # Seen here (train frame 0, 'One-North Route 1 Day/00000000.ply'):
+        # data    [453608] structured array, 27 B per point: x y z intensity device_id (float32),
+        #         semantic (uint8, raw class), instance (uint16), isVisible red green blue (uint8)
+        # points  [453608, 4] float32: x, y, z, intensity/255 (x -125..152, y -184..210, z -62..70 m)
+        # sem     [453608] int64: raw class ids, here 0 1 3 8 10 11 13 14 18 19 20 22 23 24 28 255,
+        #         including 85,805 Others (28) points; PointSegClassMapping maps them to 0-23 / 24 next
+        # packed  [453608] int64: (instance << 16) | raw class, instance bits zeroed for non-things;
+        #         39 distinct values = 27 thing instances (person, car, sign, cone) + 12 other classes
+        # With LaserMix/PolarMix this transform runs a second time, for the mixed-in frame.
         points_class = get_points_type(self.coord_type)
         results['points'] = points_class(
             points, points_dim=points.shape[-1], attribute_dims=None)

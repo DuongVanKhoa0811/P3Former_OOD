@@ -162,6 +162,20 @@ class _Det3DDataPreprocessor(DetDataPreprocessor):
             if self.voxel:
                 voxel_dict = self.voxelize(inputs['points'], data_samples)
                 batch_inputs['voxels'] = voxel_dict
+                import ipdb; ipdb.set_trace()  # DEBUG STOP 2/6, see trash/p3former_dso_walkthrough.md
+                # Seen here (train frame 0, batch 1):
+                # inputs['points']     list of 1 tensor [453608, 4] float32, after augmentation
+                # voxel_dict['voxels'] [453608, 6] float32, one row per POINT: rho, phi, z, x, y, intensity
+                # voxel_dict['coors']  [453608, 4] int32, per point: batch, rho_idx (0-479),
+                #                      phi_idx (0-359), z_idx (0-31); a voxel is 0.104 m x 1.0 deg x 0.516 m
+                # About 3.7% of the points lie beyond 50 m and 3.6% outside z [-3, 13] m; they are
+                #   clamped into the edge voxels (for example rho_idx 479).
+                # Occupied voxels V = 81,600: 5.6 points per voxel on average, 830 at most.
+                # data_samples[0].gt_pts_seg:
+                #   pts_semantic_mask, pts_instance_mask     [453608]: train id / packed id per point
+                #   voxel_semantic_mask, voxel_instance_mask [81600]: each voxel takes its most common
+                #   instance and that instance's class; 9,024 ignore voxels, 38 voxel instance ids
+                #   (one thing instance of the 39 point ids wins no voxel and is lost)
 
         if 'imgs' in inputs:
             imgs = inputs['imgs']

@@ -413,6 +413,20 @@ class _P3FormerHead(nn.Module):
         queries, features, mpe, sem_preds = self.init_inputs(
             feature_split, voxel_coor_split, batch_size)
         _, mask_preds, pos_mask_preds = self.pa_seg(queries, features, mpe, layer=0)
+        import ipdb; ipdb.set_trace()  # DEBUG STOP 4/6, see trash/p3former_dso_walkthrough.md
+        # Seen here (train frame 0, V = 81,600, epoch_36.pth loaded):
+        # features  list of B=1 [81600, 256]: backbone features after pe_conv, plus mpe
+        #           (feature_split was updated in place and holds the same tensors)
+        # mpe       list of [81600, 256]: Cartesian + polar position embedding of each voxel
+        # sem_preds list of [81600, 25]: semantic branch, features x (sem_queries weight [25, 256])^T
+        # queries   list of [143, 256]: 128 learned thing queries + 15 stuff queries (rows 9-23 of
+        #           the sem_queries weight)
+        # mask_preds, pos_mask_preds  list of [143, 81600]: layer-0 mask logits, one per query and voxel.
+        #   Trained: a thing query's mask (sigmoid > 0.5) covers 6 voxels on average and 39 of the 128
+        #   are empty; a stuff query's covers 4,864. At random init each covers about half the voxels.
+        # Step into self.transformer_decoder[i] (n, then s) to see: binary masks [143, 81600] ->
+        #   masked_features [143, 256] (sum of the features in each mask) -> gated update [143, 1, 256]
+        #   -> self-attention [143, 1, 256] -> FFN [1, 143, 256] -> new queries [143, 256]
         class_preds_buffer.append(None)
         mask_preds_buffer.append(mask_preds)
         pos_mask_preds_buffer.append(pos_mask_preds)
@@ -422,6 +436,16 @@ class _P3FormerHead(nn.Module):
             class_preds_buffer.append(class_preds)
             mask_preds_buffer.append(mask_preds)
             pos_mask_preds_buffer.append(pos_mask_preds)
+        import ipdb; ipdb.set_trace()  # DEBUG STOP 5/6, see trash/p3former_dso_walkthrough.md
+        # Seen here (train frame 0, epoch_36.pth):
+        # class_preds_buffer    7 entries for layers 0-6: None, then [143, 25] class logits
+        # mask_preds_buffer     7 x [143, 81600]: mask logits (feature part + position part)
+        # pos_mask_preds_buffer 7 x [143, 81600]: position-only mask logits, used by loss_dice_pos
+        # queries [143, 256] after 6 decoder layers; sem_preds list of [81600, 25]
+        # Last layer: a thing query's mask covers 7 voxels on average (none empty), a stuff query's 4,794.
+        # At test time predict() uses only the last layer: 108 queries score above 0.4 (99 thing,
+        #   9 stuff) -> semantic [81600] and instance [81600], with 47 thing instances (GT: 26) and
+        #   26 voxels left at 24 -> copied to the points through point2voxel_map
         return class_preds_buffer, mask_preds_buffer, pos_mask_preds_buffer, sem_preds
 
     def loss(self, batch_inputs, batch_data_samples, train_cfg):
@@ -442,6 +466,20 @@ class _P3FormerHead(nn.Module):
                 sem_preds, seg_label, ignore_index=self.ignore_index)
             losses['loss_lovasz'] = self.loss_lovasz(
                 sem_preds, seg_label, ignore_index=self.ignore_index)
+        import ipdb; ipdb.set_trace()  # DEBUG STOP 6/6, see trash/p3former_dso_walkthrough.md
+        # Seen here (train frame 0, epoch_36.pth):
+        # GT segments: 35 = 26 thing instances + 9 stuff classes, masks [35, 81600]
+        # cls_targets_buffer   7 layers x [143]: target class per query, 25 = "no object"
+        # mask_targets_buffer  7 layers x [143, 81600]: the 0/1 GT mask each query must predict
+        # label_weights_buffer 7 layers x [143, 25]
+        # Every layer matches 26 thing queries to the 26 GT instances; the 9 stuff queries whose
+        #   class is present get that class's mask, the other 6 get "no object".
+        # seg_label [81600] and sem_preds [81600, 25]: the inputs of loss_ce and loss_lovasz
+        # losses: 29 terms (loss_cls_1-6, loss_mask_0-6, loss_dice_0-6, loss_dice_pos_0-6, loss_ce,
+        #   loss_lovasz), total 3.29 with the trained weights and 104 at random init. mmengine adds
+        #   the 'decode.' prefix, sums them and runs backward.
+        # GPU here: PyTorch holds 8.3 GB, the whole process 23.9 GB in nvidia-smi (the first sparse
+        #   convolution reserves about 13.5 GB that PyTorch doesn't count).
         return losses
 
     def bipartite_matching(self, class_preds, mask_preds, pos_mask_preds, batch_data_samples):

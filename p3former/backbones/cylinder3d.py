@@ -496,4 +496,13 @@ class _Asymm3DSpconv(BaseModule):
             ddcm.features = self.addBn(ddcm.features)
             ddcm.features = self.addAct(ddcm.features)
         
+        import ipdb; ipdb.set_trace()  # DEBUG STOP 3/6, see trash/p3former_dso_walkthrough.md
+        # Seen here (train frame 0):
+        # voxel_features [81600, 16]: the SegVFE output, input of this backbone; coors [81600, 4]
+        # down_skip_list: each down block's output before pooling, reused by the up path
+        #   [0] [81600, 64]  on 480x360x32     [1] [55055, 128] on 240x180x16
+        #   [2] [20309, 256] on 120x90x8       [3] [10956, 512] on 60x45x8
+        # down_pool [4066, 512] on 30x23x8: the bottleneck (the last two pools keep z at 8)
+        # up        [81600, 64]: back at full resolution, the same voxels in the same order as the input
+        # ddcm      [81600, 256]: returned; DDCM gate, concatenated with up (64 + 64), SubMConv 128->256
         return ddcm
