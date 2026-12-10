@@ -22,7 +22,7 @@
 
 `_PanopticSegMetric.process` (`evaluation/metrics/panoptic_seg_metric.py`, PQ/RQ/SQ with `min_num_points=50`) is overridden to store only its two masks. It used to copy every `ood_*` array, which doubled the evaluator's RAM.
 
-## OCCUQ density scores (branch `ood-baselines/occuq`)
+## OCCUQ density scores
 
 - `_P3FormerHead(occuq_cfg=...)` builds `_OCCUQHead` (`p3former/decode_heads/occuq_head.py`) on `pe_features`, next to `sem_queries`. The keys are `head`, `freeze_base`, `loss_weight`, `gmm_file`, `pe_gmm_file` and `score_chunk`.
 - With `freeze_base` (variant A), `_P3Former` freezes everything else and keeps it in eval mode, except the data preprocessor: it builds the voxel labels only in training mode.

@@ -25,7 +25,7 @@ Outputs go to `work_dirs/<config-name>/`, with the log in a timestamped subdirec
 - `work_dirs/p3former_2xb1_3x_{dso,semantickitti}/epoch_36.pth`: our own runs.
 - `checkpoint/semantickitti_val_62.6.pth`: the official checkpoint, used with the `8xb2` configs.
 
-OCCUQ (branch `ood-baselines/occuq`):
+OCCUQ:
 
 ```bash
 python tools/fit_occuq_gmm.py <occuq config> <checkpoint> --features head|pe --out <file> --check 5

@@ -1,6 +1,6 @@
 # Offline analysis tools (`tools/`)
 
-These tools read test.py logs, the logit dumps, or the feature samples; the center/boundary tools also read the annotation PLYs, which they never write. Only `extract_point_features.py` runs the model. Each tool's module docstring lists its inputs, its outputs and a run command.
+These tools read test.py logs, the logit dumps, or the feature samples; the center/boundary tools also read the annotation PLYs, which they never write. Only `extract_point_features.py` and `fit_occuq_gmm.py` run the model. Each tool's module docstring lists its inputs, its outputs and a run command.
 
 - `make_dso_hierarchy_variants.py`: generates the `configs/p3former/hier/` configs. They cover every set partition of the six base groups plus one split hierarchy, 203 hierarchies in 17 batches, on the Cetran split.
 - `summarize_hierarchy_ablation.py LOG... --family group|gn`: prints the per-hierarchy Δ vs flat and `improvement` = mean ΔAUROC + mean ΔAP − mean ΔFPR@95, with an optional `--plot`. It refuses `--family gn` on sweep logs.
@@ -30,6 +30,8 @@ These tools read test.py logs, the logit dumps, or the feature samples; the cent
   - `--reference test_cetran` measures every set against the Test + Cetran bank.
 - `plot_ood_class_resemblance.py [RES_DIR] [--space full|appearance]`: the profile, feature-bubble and hypothesis figures.
 - `plot_feature_tsne.py [--space full|appearance]`: a t-SNE of the feature samples, with one fixed colour per class (`CLASS_COLOURS`) and OOD in black.
+- `fit_occuq_gmm.py CONFIG CKPT --features head|pe --out FILE [--check N] [--from-sums PATH] [--limit N]`: runs the model over the training split on a GPU (~15–30 min) and fits OCCUQ's one Gaussian per ID class. `--limit N` stops after N frames, for smoke runs. The details are in `architecture/ood-pipeline.md`.
+- `compare_occuq_grouping.py --pe DIR --a SEED_DIR... --c SEED_DIR... --out REPORT.md`: reads logs only. It compares the OCCUQ runs with the 33 robust splits of `divided_mass/robust.tsv`. Every score is reduced to a single-score improvement against the mean of the flat MSP, Energy and Entropy rows, and each variant gets a verdict per set against the best split: `better`, `worse` or `too close to call`.
 - `center_boundary/center_boundary.py [--workers N] [--limit N] [--resamples 1000] [--skip-accumulate] [--out-dir DIR]`: the center/boundary analysis (Part A). It lists the 33 robust splits from the six sweep logs. For every frame of the Test and Cetran dumps it checks the dump against its PLY, measures each point's 3D distance to the nearest point of another label (boundary when under 0.5 m), and bins the scores of flat MSP, flat Energy and each split's g = min(P_A, P_B), in float64. Its statistics are in `center_boundary/center_boundary_stats.py`, which has no command line. It writes `<dump-root>/center_boundary/` (`work_dirs/p3former_2xb1_3x_dso_ood_dump/center_boundary`, a link to `/mnt/sandisk`):
   - `hist.npz`, `splits.tsv` and `meta.json`;
   - `metrics.tsv` (AUROC, AP, FPR@95, KL and J per set, score and subset), `bootstrap.tsv` (ΔAUROC and ΔJ, center minus boundary, with block-bootstrap intervals and the set verdict) and `verdict.tsv`;
