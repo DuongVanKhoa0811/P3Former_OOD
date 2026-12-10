@@ -237,7 +237,7 @@ echo "Done ($MODE)."
 if want core; then
   cat <<EOF
 Next, on the server:
-  - Create the p3former env (DOCs.md, "2026-08-05 — Environment setup"). The versions used here
+  - Create the p3former env (DOCs.md, "Setup and commands"). The versions used here
     are in $REPO/$FREEZE.
   - Check the GPUs: nvidia-smi --query-gpu=name,compute_cap --format=csv. torch 1.10.1+cu111 is
     built up to compute capability 8.6: on 8.9 cuSOLVER fails (.claude/rules/torch-cuda-pitfalls.md),

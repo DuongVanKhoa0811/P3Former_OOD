@@ -1,0 +1,115 @@
+# 2026-08-05 to 2026-08-11 — Setup, training and testing commands as first logged
+
+Full record of the "Setup and commands" section of `DOCs.md` ([DOCs.md](../../DOCs.md)): its four
+entries as they were written, moved here when `DOCs.md` was reordered on 2026-12-10. Paths are
+relative to the repo root. Since the class-set revision of 2026-08-14 the `2xb1` configs are the
+ones in use; the `1xb2` and `4xb1` commands below are kept as logged.
+
+## 2026-08-05 — Environment setup
+
+Conda env `p3former` (base conda's libmamba solver is broken, so use `--solver=classic`):
+
+```bash
+conda create -n p3former python=3.8 -y --solver=classic
+conda activate p3former
+```
+
+Install the pinned stack (the README wraps the PyTorch URL across two lines — it must be one line):
+
+```bash
+pip install torch==1.10.1+cu111 torchvision==0.11.2+cu111 torchaudio==0.10.1 -f https://download.pytorch.org/whl/cu111/torch_stable.html
+pip install openmim
+mim install mmengine==0.7.4
+mim install mmcv==2.0.0rc4
+mim install mmdet==3.0.0
+mim install mmdet3d==1.1.0
+wget https://data.pyg.org/whl/torch-1.10.0%2Bcu113/torch_scatter-2.0.9-cp38-cp38-linux_x86_64.whl
+pip install torch_scatter-2.0.9-cp38-cp38-linux_x86_64.whl
+pip install yapf==0.40.1   # newer yapf breaks mmengine 0.7.4 (FormatCode 'verify' kwarg)
+```
+
+## 2026-08-05 — Data setup
+
+SemanticKITTI lives on the SSD; the repo expects `data/semantickitti`, so symlink it:
+
+```bash
+mkdir -p data
+ln -s /mnt/ssd/khoadv/projects/OOD_PanSeg_3D/data/SemanticKITTI data/semantickitti
+```
+
+Info pkls (`semantickitti_infos_{train,val,trainval,test}.pkl`) are generated with:
+
+```bash
+python tools/create_data.py semantickitti --root-path data/semantickitti --out-dir data/semantickitti --extra-tag semantickitti
+```
+
+## 2026-08-06 — Training commands
+
+DSO (this machine, single GPU — ~0.9 s/iter, ~18.8 GB at batch 2, ≈40 h for 36 epochs):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python train.py configs/p3former/p3former_1xb2_3x_dso.py
+```
+
+DSO (4x A5000 24 GB server, batch 1 per GPU, effective batch 4):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash dist_train.sh configs/p3former/p3former_4xb1_3x_dso.py 4
+```
+
+SemanticKITTI (single GPU, batch 2):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python train.py configs/p3former/p3former_1xb2_3x_semantickitti.py
+```
+
+SemanticKITTI (4x A5000, batch 1 per GPU):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash dist_train.sh configs/p3former/p3former_4xb1_3x_semantickitti.py 4
+```
+
+Notes:
+
+- Append `--resume` to continue an interrupted run from the latest checkpoint.
+- `PORT=29511 ...` in front of dist_train.sh if the default port is busy.
+- Outputs land in `work_dirs/<config-name>/`; checkpoints every 5 epochs, val PQ table every epoch.
+- Run status: DSO 1xb2 ✅ done · SemanticKITTI 4xb1 ✅ done · SemanticKITTI 1xb2 🔄 running ·
+DSO 4xb1 ❌ out-of-memory on 24 GB A5000s (DSO frames are ~416k pts; no checkpoint produced).
+
+## 2026-08-11 — Testing commands
+
+`epoch_36.pth` is the final checkpoint; check the training log's per-epoch val PQ and substitute
+the best epoch's checkpoint (saved at 5, 10, ..., 35, 36) if it isn't the last one.
+
+DSO 1xb2 — val split (Chinatown Route 1 Day, 401 frames; this is what test.py evaluates by default):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python test.py configs/p3former/p3former_1xb2_3x_dso.py work_dirs/p3former_1xb2_3x_dso/epoch_36.pth
+```
+
+DSO 1xb2 — held-out test split (One-North Route 2 Day + Ubin Route 1 + Ubin Route 3, 2625 frames;
+the two rural Ubin routes are a deliberate urban→rural domain shift):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python test.py configs/p3former/p3former_1xb2_3x_dso.py work_dirs/p3former_1xb2_3x_dso/epoch_36.pth --cfg-options test_dataloader.dataset.dataset.ann_file=dso_infos_test.pkl
+```
+
+SemanticKITTI 1xb2 — val split (4071 scans; run after training finishes):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python test.py configs/p3former/p3former_1xb2_3x_semantickitti.py work_dirs/p3former_1xb2_3x_semantickitti/epoch_36.pth
+```
+
+SemanticKITTI 4xb1 — val split:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python test.py configs/p3former/p3former_4xb1_3x_semantickitti.py work_dirs/p3former_4xb1_3x_semantickitti/epoch_36.pth
+```
+
+Notes:
+
+- SemanticKITTI "testing" means the val split — the official test split is unlabeled
+(submission-only, via the `_submit` config).
+- The two DSO evals contend with whatever is training on GPU 1; run them after the
+SemanticKITTI 1xb2 run finishes (or on GPU 0 when it is free — eval is light).

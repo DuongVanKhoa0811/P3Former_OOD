@@ -26,7 +26,7 @@ The detailed instructions are split by topic into `.claude/rules/`. Rules withou
 | `commands.md` | train, test, multi-GPU and data-preparation commands; outputs and checkpoints |
 | `testing.md` | unit-test suite |
 | `configs.md` | config naming, variants, generated configs, overrides |
-| `experiment-log.md` | `DOCs.md` working log and reference documents |
+| `experiment-log.md` | `DOCs.md`, the experiment log (newest first), and reference documents |
 | `machine-resources.md` | GPU, RAM and disk budgets; detached long jobs; copying data to another server |
 | `dso-dataset.md` | DSO class set, OOD classes, splits |
 | `offline-tools.md` | analysis scripts in `tools/` |
@@ -73,7 +73,7 @@ Numbers are AUROC / AP / FPR@95 in % unless a row says otherwise, and ΔAUROC is
   - `ood-baselines/grouping` was pushed to origin on 2026-10-06.
 - **OCCUQ's feature-density score** [10-10]: the head, the Gaussian fit, three configs and the comparison with the robust splits. Variants A and C ran with seeds 0–2, as PBS jobs on server C.
 - **Center or boundary** [10-26]: the tools in `tools/center_boundary/`, the full run on Test and Cetran, the PLY samples and the private website.
-- **One branch** (2026-12-10): `main` moved forward to `ood-baselines/center-boundary`, and `ood-baselines/occuq` was merged into it (see `rules/branches.md`).
+- **One branch** (2026-12-10): `main` moved forward to `ood-baselines/center-boundary`, and `ood-baselines/occuq` was merged into it (see `rules/branches.md`). `DOCs.md` became one log, newest first, with the setup and command entries as a standing section at its top.
 
 ### Current status
 
