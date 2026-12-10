@@ -544,6 +544,41 @@ reaches 0.12 at the class level and 0.03 at the split level.
 
 Full record (method, commands, Tables A–D, seed and k = 50 checks, figures, t-SNE): [docs/experiments/2026-09-30-ood-resemblance.md](docs/experiments/2026-09-30-ood-resemblance.md)
 
+## 2026-10-10 — OCCUQ density scores vs the robust grouping splits (DSO)
+
+OCCUQ (Heidrich, Beemelmanns et al., ICRA 2025) scores a point by the density of its voxel
+feature under one full-covariance Gaussian per class, fitted on the training split (spec
+`docs/superpowers/specs/2026-10-07-occuq-density-design.md`, plan
+`docs/superpowers/plans/2026-10-07-occuq-density.md`). **pe** fits the Gaussians on the base
+checkpoint's `pe_features`, with no training; **A** trains a spectrally normalized
+residual-MLP head on the frozen base model; **C** trains the same head while fine-tuning the
+whole model. A and C ran with seeds 0, 1 and 2 on server C's V100s. Each score is reduced to
+I = (AUROC − R_AUROC) + (AP − R_AP) − (FPR@95 − R_FPR@95), with R the mean of the base
+model's flat MSP, Energy and Entropy, and compared with the best of the 33 robust grouping
+splits (branch `ood-baselines/grouping`, `DOCs.md` 2026-09-30, divided mass).
+
+| I (like-for-like) | Cetran | test | test + Cetran |
+| --- | --- | --- | --- |
+| best robust split | 31.99 | 41.00 | 32.38 |
+| flat Energy (base model) | 9.45 | 21.34 | 16.77 |
+| OCCUQ pe | -22.12 | -37.17 | -33.13 |
+| OCCUQ A (mean of 3 seeds) | 1.64 | -15.70 | -12.29 |
+| OCCUQ C (mean of 3 seeds) | 7.30 | -14.70 | -9.81 |
+
+All nine verdicts are `worse`: no variant beats any of the 33 splits, and every mean stays
+below flat Energy. A's head features score far better than pe's `pe_features`, and C is 1.0 to 5.7
+points above A. C keeps PQ (mean 35.14 / 47.05 / 46.61 on Cetran / test / test + Cetran,
+against the base model's 35.35 / 46.50 / 46.20). The three dead `pe_features` dimensions do
+not explain `density_pe`'s weak AP.
+
+Added on 2026-10-22: chosen on one set, the best split does not transfer. With the Group
+score it was chosen with, Cetran's `s3.4.8.17` gives −7.30 on test and test's `s16` gives
+5.59 on Cetran, beating none of the 33 splits there. Against that held-out split, all three
+C seeds (5.97 to 9.19) would beat grouping on Cetran; every other verdict stays `worse`.
+
+Full record (commands, run script and PBS jobs, out-of-memory history, per-set, per-seed and
+cross-set tables, dead-dimension check): [docs/experiments/2026-10-10-occuq-density.md](docs/experiments/2026-10-10-occuq-density.md)
+
 ## 2026-10-26 — Center or boundary: where do the robust splits separate ID from OOD?
 
 The user's hypothesis: an object's center is stable and its boundary noisier. Put as a

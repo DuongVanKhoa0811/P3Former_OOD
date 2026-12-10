@@ -10,7 +10,7 @@ Fork of [P3Former](https://github.com/InternRobotics/P3Former) (DETR-style trans
 - **Post-hoc point-level OOD scoring** from the auxiliary semantic branch: MSP, MaxLogit, ODIN, Energy and Entropy, each also in hierarchy-aware Group and Group-Normalised (GN) variants, plus an OOD metric.
 - **Offline analysis tools** that recompute any score or class hierarchy from dumped per-point logits, without running the model.
 
-This is branch `ood-baselines/center-boundary`, created from `ood-baselines/grouping` at a39291e. It adds to grouping's work the center/boundary analysis of the 33 robust two-group splits, with its PLY samples and a private website; `rules/branches.md` lists the OOD branches and how changes move between them. `trash/`, `work_dirs/`, `data/`, `checkpoint/`, `papers/`, a root-level `CLAUDE.md` and `AGENTS.md` are gitignored.
+This is `main`. On 2026-12-10 it took in `ood-baselines/center-boundary` (which holds `ood-baselines/flat` and `ood-baselines/grouping`) and `ood-baselines/occuq`, so it has every line of work: the flat baselines, the Group / GN work, the center/boundary analysis of the 33 robust two-group splits, and OCCUQ's feature-density score. `rules/branches.md` lists the branches. `trash/`, `work_dirs/`, `data/`, `checkpoint/`, `papers/`, a root-level `CLAUDE.md` and `AGENTS.md` are gitignored.
 
 ## Rules
 
@@ -35,7 +35,7 @@ The detailed instructions are split by topic into `.claude/rules/`. Rules withou
 | `architecture/model.md` | segmentor and P3Former head internals (scoped: `p3former/`) |
 | `architecture/ood-pipeline.md` | how OOD scores flow from the head to the metric |
 
-## Progress log (updated 2026-10-26)
+## Progress log (updated 2026-12-10)
 
 Numbers are in %, and ΔAUROC in percentage points. The dates in brackets are `DOCs.md` entries; the long ones link to their full record in `docs/experiments/`. Grouping's long log (2026-08-12 to 2026-10-06) stays on `ood-baselines/grouping`.
 
@@ -61,6 +61,20 @@ Spec `docs/superpowers/specs/2026-10-23-center-boundary-design.md`, plan `docs/s
 | Boundary shares | 17.21% of the ID points and 28.06% of the OOD points on Test; 20.12% and 30.01% on Cetran. |
 | Samples | 14 frames picked from the labels. PLY views in `center_boundary/ply/` (504 files, 5.17 GB; the viewer is on `origin/mac-visualization`). Private website: https://claude.ai/artifact/MJnh72uxFnceydtoGv1Seb (128 files, frames as base64 text). |
 | Open | The comparison is descriptive, and the 33 splits were selected on these same sets. The voxel-sharing mechanism is untested. The robust splits are still not confirmed online on data they were not selected on. The user's look at the published page, the spec's last check (every frame draws, the pickers and keys work, both themes read), is still pending; a headless-browser run of the local site passed all 14 frames, the keys, focus and dark mode. |
+
+### OCCUQ (done 2026-10-10)
+
+- **Built** (plan `docs/superpowers/plans/2026-10-07-occuq-density.md`): OCCUQ's feature-density OOD score. A spectrally normalised residual-MLP head, `_OCCUQHead`, sits next to `sem_queries` in `_P3FormerHead(occuq_cfg=...)`; `tools/fit_occuq_gmm.py` fits one Gaussian per ID class on the training split; `predict` scores `density` (the head's features) and `density_pe` (the base model's `pe_features`). Three configs: `_occuq_pe` (evaluation only), `_occuq_a` (head trained on the frozen model) and `_occuq_c` (end-to-end fine-tune); A and C ran with seeds 0–2. `tools/compare_occuq_grouping.py` compares them with grouping.
+- **Verdict** against the best of the 33 robust grouping splits (like-for-like improvement, over the seeds). No variant beats grouping on any set:
+
+  | variant | Cetran | test | test + Cetran |
+  | --- | --- | --- | --- |
+  | pe | worse | worse | worse |
+  | A | worse | worse | worse |
+  | C | worse | worse | worse |
+
+- **Transfer** (added 2026-10-22): chosen on one set, the best split does not transfer. With the Group score it was chosen with, Cetran's best split gives −7.30 on test and test's gives 5.59 on Cetran, beating none of the 33 splits there. Against that held-out split, C would be `better` on Cetran; every other verdict stays `worse`.
+- **Log.** The `DOCs.md` entry of 2026-10-10 summarizes the result. Its full record (commands, per-set and cross-set tables, C's per-seed PQ / mIoU, the dead-dimension check) is `docs/experiments/2026-10-10-occuq-density.md`.
 
 ### Standing decisions
 

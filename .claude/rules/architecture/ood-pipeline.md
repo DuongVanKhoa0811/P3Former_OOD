@@ -21,3 +21,11 @@
 5. **Dump.** `_OODLogitsDumpMetric` (`evaluation/metrics/ood_logits_dump.py`) writes one npz per frame (logits, ood, valid, mapped) and refuses a non-empty `out_dir`.
 
 `_PanopticSegMetric.process` (`evaluation/metrics/panoptic_seg_metric.py`, PQ/RQ/SQ with `min_num_points=50`) is overridden to store only its two masks. It used to copy every `ood_*` array, which doubled the evaluator's RAM.
+
+## OCCUQ density scores (branch `ood-baselines/occuq`)
+
+- `_P3FormerHead(occuq_cfg=...)` builds `_OCCUQHead` (`p3former/decode_heads/occuq_head.py`) on `pe_features`, next to `sem_queries`. The keys are `head`, `freeze_base`, `loss_weight`, `gmm_file`, `pe_gmm_file` and `score_chunk`.
+- With `freeze_base` (variant A), `_P3Former` freezes everything else and keeps it in eval mode, except the data preprocessor: it builds the voxel labels only in training mode.
+- `tools/fit_occuq_gmm.py` fits one Gaussian per ID class on the training split (`p3former/utils/gmm_fit.py`). Every class covariance gets the same diagonal, a ridge of 1e-6 × the mean pooled variance plus a shared jitter, because `pe_features` has a dead dimension. The pass saves its sums to `<out stem>.sums.pth`, and `--from-sums` finalizes them without a new pass.
+- `predict` scores `density` and `density_pe` = asinh(−log q) with `p3former/utils/gmm_density.py`, with TF32 off only there, and stores them as `ood_density` and `ood_density_pe`. List them in `_OODPointMetric`'s `score_keys`.
+- A Gaussian file carries a fingerprint of the weights that produced its feature, and `predict` refuses a file fitted for other weights.
