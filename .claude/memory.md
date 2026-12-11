@@ -22,7 +22,7 @@ The repo is public, so login addresses (hosts, IPs, users, jump hosts) stay out 
 
 ## B: a 4× H200 server
 
-- Interpreter: `~/anaconda3/envs/p3former/bin/python`. It has torch 2.0.1+cu118 instead of the pinned 1.10.1+cu111, which has no kernels for the H200 (sm_90); mmcv, mmdet, mmdet3d and mmengine are the pinned versions. On 2026-10-08 it imported and saw the GPUs; no train or eval run with it has been checked yet.
+- Interpreter: `~/anaconda3/envs/p3former/bin/python`. It has torch 2.0.1+cu118 instead of the pinned 1.10.1+cu111, which has no kernels for the H200 (sm_90); mmcv, mmdet, mmdet3d and mmengine are the pinned versions. The `DOCs.md` entry of 2026-10-07 has the commands that built it. On 2026-10-08 it imported and saw the GPUs; no train or eval run with it has been checked yet.
 - Clone: `~/khoadv/projects/OOD_PanSeg_3D/P3Former_OOD`. The data copied from A is in `~/khoadv/projects/OOD_PanSeg_3D/store`, symlinked into the clone.
 - Disk: `/home` has ~2.2 TB free and `/` only ~8 GB. There is no `/mnt/sandisk`; put large outputs in the store.
 - The login account is shared with other projects: keep everything under `~/khoadv/`.

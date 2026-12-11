@@ -7,8 +7,8 @@ full record in `docs/experiments/`.
 ## Setup and commands (server A)
 
 The commands in use today. Every command in this file runs from the repository root with the
-`p3former` environment active. Servers B and C differ in the interpreter, the disks and how a
-GPU job starts: see `.claude/memory.md`.
+`p3former` environment active. Servers B and C differ in the interpreter, the disks and how a GPU
+job starts: see `.claude/memory.md`. B's environment is built differently: see the 2026-10-07 entry.
 
 | Path | Contents |
 | --- | --- |
@@ -146,6 +146,50 @@ python tools/compare_occuq_grouping.py --pe <dir> --a <seed dirs> --c <seed dirs
   would beat grouping on Cetran; every other verdict stays `worse`.
 
 Full record (commands, run script and PBS jobs, out-of-memory history, per-set, per-seed and cross-set tables, dead-dimension check): [docs/experiments/2026-10-10-occuq-density.md](docs/experiments/2026-10-10-occuq-density.md)
+
+## 2026-10-07: Environment setup on the H200 server (server B)
+
+The pinned stack of "Setup and commands" does not run on the 4× H200 server. The H200 is sm_90 and
+the cu111 builds stop at sm_86: `torch 1.10.1+cu111` fails even a scalar add
+(`no kernel image is available for execution on the device`), and the prebuilt mmcv wheels have no
+sm_90 code and no PTX (checked: 2.0.0rc4 for cu111 and 2.0.1 for cu118; no 2.0.0rc4 wheel exists for
+cu118). The `p3former` env on B keeps every other pin, moves torch to `2.0.1+cu118` (torch 2.0 is
+the first release with sm_90 kernels) and compiles mmcv for sm_90. The compile needs a CUDA 11.8
+nvcc inside the env, because torch refuses to build extensions with the system nvcc 12.8
+(major-version mismatch), and nvcc 11.8 needs gcc-11 because it rejects the default gcc 12:
+
+```bash
+conda create -n p3former python=3.8 -y   # the default libmamba solver works on B
+conda activate p3former
+pip install torch==2.0.1+cu118 torchvision==0.15.2+cu118 --extra-index-url https://download.pytorch.org/whl/cu118
+conda install -y -c nvidia/label/cuda-11.8.0 cuda-nvcc=11.8 cuda-libraries-dev=11.8 cuda-cccl=11.8 \
+    cuda-nvrtc-dev=11.8 cuda-driver-dev=11.8 cuda-nvtx=11.8 cuda-profiler-api=11.8
+printf 'torch==2.0.1+cu118\ntorchvision==0.15.2+cu118\nnumpy==1.24.4\nyapf==0.40.1\nmmcv==2.0.0rc4\n' > constraints.txt
+pip install openmim ninja yapf==0.40.1 mmengine==0.7.4 -c constraints.txt
+CUDA_HOME=$CONDA_PREFIX FORCE_CUDA=1 MMCV_WITH_OPS=1 TORCH_CUDA_ARCH_LIST="9.0" MAX_JOBS=48 CC=gcc-11 CXX=g++-11 \
+    pip install --no-build-isolation --no-binary mmcv --no-cache-dir mmcv==2.0.0rc4 -c constraints.txt
+pip install mmdet==3.0.0 mmdet3d==1.1.0 -c constraints.txt
+pip install torch_scatter==2.1.2 -f https://data.pyg.org/whl/torch-2.0.0+cu118.html
+```
+
+The constraints file stops later installs from replacing torch, numpy, yapf or the sm_90 mmcv
+build. No separate spconv is needed: the backbone and head import sparse conv from `mmcv.ops`.
+Checks:
+
+- `pip check` reports no broken requirements.
+- The 81 unit tests pass.
+- On an H200, P3Former built from `p3former_2xb1_3x_dso_ood.py` runs on 30k synthetic points.
+  Predict returns the masks and the five OOD scores, and a training step runs with backward.
+  Peak GPU memory is 5.5 GB.
+
+Differences from the torch 1.10 env:
+
+- cuSOLVER ops (`cholesky`, `inv`) now work on the GPU.
+- `torch.backends.cuda.matmul.allow_tf32` defaults to False (it was True in torch 1.10);
+  cuDNN convs still use TF32. Expect small numeric differences from the 1.10 runs.
+- `torch.distributed.launch` now passes `--local-rank`, which `test.py` rejects
+  (`train.py` accepts both spellings), so `bash dist_test.sh` fails. Use single-GPU
+  `python test.py`, or `torchrun --nproc_per_node=N test.py <config> <ckpt> --launcher pytorch`.
 
 ## 2026-09-30: Do the best splits group the classes the OOD points resemble? (feature space)
 
