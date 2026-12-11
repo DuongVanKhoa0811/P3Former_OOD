@@ -14,3 +14,4 @@ All work is on `main`. On 2026-12-10 `main` was moved forward to `ood-baselines/
 - New work goes on `main`, or on a short-lived branch that is merged back into `main`. `DOCs.md`, its records in `docs/experiments/` and the progress log in `.claude/CLAUDE.md` exist once, on `main`.
 - A plain `ood-baselines` branch can't exist while any `ood-baselines/*` does: git stores the ref `ood-baselines` as a file and `ood-baselines/*` inside a directory of the same name.
 - On GitHub, the ruleset "Restriction for merge and delete" (no deletion, no force-push, pull request required, owner bypass) should target `refs/heads/ood-baselines/**` and `refs/heads/archive/**`.
+- `main` is under a pull-request rule too. A direct push by the owner goes through with the bypass, and GitHub answers "Bypassed rule violations for refs/heads/main" (seen on 2026-12-11).
